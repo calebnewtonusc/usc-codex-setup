@@ -1,0 +1,793 @@
+#!/usr/bin/env python3
+"""
+usc: what a Hall student types. One block a day and a week that adds up live
+here; everything else goes to chewbacca-usc, the file shared with Chewbacca.
+
+  usc today                    one block, its first step, what's due in 48 hours
+                               (plain `usc` runs this too)
+  usc week [--hours N]         the hours the next 7 days need against yours
+  usc done <name>              mark something finished
+  usc hours <name> <n>         replace the guess for how long something takes
+  usc add <course> <name> <date>  add work Brightspace doesn't know about
+  usc sync [--apply]           new work and finished dropboxes from Brightspace
+  usc setup                    check that Brightspace is signed in
+
+Runs on stock python3. Reads the ledger through bin/coursework-python, so a
+date or a status means the same thing here as in `coursework due`.
+"""
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+ROOT = Path(os.environ.get("CHEWBACCA_ROOT") or Path(__file__).resolve().parent.parent)
+CONFIG = Path(os.environ.get("CHEWBACCA_USC_CONFIG") or Path.home() / ".hall" / "usc.json")
+OWN = ("today", "week", "done", "hours", "add", "sync", "setup")
+
+# Guessed, never measured: no student has logged real hours against these yet.
+# Every one prints with a ~ so nobody takes it for a fact, and `usc hours`
+# replaces it. Order matters: "Midterm Paper" is a paper, "Lab Quiz" is a quiz.
+GUESSES = (
+    ("paper", r"\b(paper|essay|project|portfolio|thesis|draft)\b", 4),
+    ("exam", r"\b(exam|midterm|final|test)\b", 6),
+    ("quiz", r"\bquiz(zes)?\b", 1),
+    ("talk", r"\b(presentation|pitch|slides|demo)\b", 3),
+    ("lab", r"\b(lab|pre-?lab|post-?lab)\b", 1.5),
+    ("reading", r"\b(read|reading|chapter)\b", 1),
+    ("post", r"\b(discussion|poll|survey|post|response)\b", 0.5),
+)
+DEFAULT_HOURS = 2  # guessed, never measured
+# Guessed, never measured. Students with no hours on file get 1 hour blocks,
+# and 2 hours is the longest block anyone is told to sit through.
+NO_HOURS_BLOCK = 1
+LONGEST_BLOCK = 2
+SHORTEST_BLOCK = 0.5
+# Hours are floats: 1.1 + 2.2 against 3.3 printed "short 4.44089e-16 hours" in
+# review on 2026-11-05, and 61 hours / 7 * 7 came back under 61.
+EPSILON = 1e-9
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def load_coursework():
+    loader = importlib.machinery.SourceFileLoader("coursework_python", str(ROOT / "bin" / "coursework-python"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def kind_of(item):
+    text = f"{item['name']} {item['type']}".lower()
+    for kind, pattern, _ in GUESSES:
+        if re.search(pattern, text):
+            return kind
+    return "other"
+
+
+def estimate(item):
+    for kind, _, hours in GUESSES:
+        if kind == item["kind"]:
+            return hours
+    return DEFAULT_HOURS
+
+
+def load_items():
+    """(unfinished items with a date, soonest first; unfinished items with no
+    readable date). (None, []) when there's no ledger yet."""
+    cw = load_coursework()
+    if not os.path.exists(cw.DIR):
+        return None, []
+    _, courses = cw.load_ledger()
+    items, undated = [], []
+    for course in courses:
+        rows = cw.or_(cw.get(course, "deliverables"), cw.get(course, "assignments"), [])
+        for raw in rows if isinstance(rows, list) else []:
+            if not isinstance(raw, dict):
+                continue
+            # One row at a time, so a row's hours can't land on a same-named row.
+            d = cw.deliverables([dict(course, deliverables=[raw])])[0]
+            if not cw.is_open(d):
+                continue
+            item = dict(d, course=cw.jstr(d["course"]), name=cw.jstr(d["name"]))
+            item["kind"] = kind_of(item)
+            given = raw.get("hours")
+            ok = isinstance(given, (int, float)) and not isinstance(given, bool) and given > 0
+            item["hours"] = given if ok else estimate(item)
+            item["guess"] = not ok
+            (items if d["due"] else undated).append(item)
+    # Earliest deadline first: when any order can meet every deadline, this
+    # one does, so it's the block order and the order the week is checked in.
+    items.sort(key=lambda i: (i["due"], -i["hours"], i["course"], i["name"]))
+    return items, undated
+
+
+def load_config():
+    try:
+        cfg = json.loads(CONFIG.read_text())
+        return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def week_hours():
+    hours = load_config().get("week_hours")
+    ok = isinstance(hours, (int, float)) and not isinstance(hours, bool) and 0 <= hours <= 168
+    return hours if ok else None
+
+
+def clock(hours):
+    if hours < 1:
+        return f"{round(hours * 60)} min"
+    return f"{hours:g} h"
+
+
+def amount(item):
+    return ("~" if item["guess"] else "") + f"{item['hours']:g} h"
+
+
+def day(date):
+    return date.strftime("%a %b ") + str(date.day)
+
+
+def block_length(item, have):
+    """Rounded to 15 minutes. A block never runs past what the item needs."""
+    share = NO_HOURS_BLOCK if have is None else have / 7
+    size = max(SHORTEST_BLOCK, min(LONGEST_BLOCK, share))
+    return round(min(item["hours"], size) * 4) / 4 or SHORTEST_BLOCK
+
+
+def first_step(item):
+    # shlex.quote: a Brightspace title is someone else's text, and this line
+    # gets pasted into a shell. "Budget $500 Memo" in double quotes loses $5.
+    folder = shlex.quote(item["course"].replace(" ", "-"))
+    asks = f'brightspace instructions {shlex.quote(item["course"])} {shlex.quote(item["name"])}'
+    return {
+        "exam": f"Run `usc read {folder}` and write down the 3 topics you can't explain yet.",
+        "quiz": f"Run `usc read {folder}` and write down the one topic you can't explain yet.",
+        "paper": f"Run `{asks}`, then write one sentence saying what you'll argue or make.",
+        "talk": f"Run `{asks}`, then write the one thing the room should remember.",
+        "lab": f"Run `{asks}` and list what you have to bring or finish first.",
+        "reading": "Open the reading and get through the first section with a pen in your hand.",
+        # `brightspace instructions` only knows dropboxes, and these usually aren't.
+        "post": "Open it in Brightspace and write your first sentence.",
+    }.get(item["kind"], f"Run `{asks}` and write down the first thing it asks for.")
+
+
+def visible(text):
+    """A title as the student sees it. Matching uses this too, so the command
+    printed for a row can't land on a different row that prints the same."""
+    return CONTROL.sub("", text)
+
+
+def selector(item, items):
+    """The shortest thing `usc done` accepts for this one item, quoted to paste."""
+    shared = any(visible(i["name"]) == visible(item["name"]) and i["course"] != item["course"] for i in items)
+    return shlex.quote(visible(f"{item['course']} {item['name']}" if shared else item["name"]))
+
+
+def no_ledger():
+    print("No courses yet. Run: usc lockin")
+    return 1
+
+
+def today(as_json):
+    items, undated = load_items()
+    if items is None:
+        return no_ledger()
+    now = load_coursework().today()
+    late = [i for i in items if i["due"] < now]
+    ahead = [i for i in items if i["due"] >= now]
+    soon = [i for i in ahead if (i["due"] - now).days <= 2]
+    pick = ahead[0] if ahead else None
+    length = block_length(pick, week_hours()) if pick else None
+    if as_json:
+        print(json.dumps({
+            "date": now.isoformat(),
+            "block": pick and {"course": pick["course"], "name": pick["name"], "due": pick["date"],
+                               "hours": length, "needs": pick["hours"], "guess": pick["guess"],
+                               "first_step": first_step(pick)},
+            "due_48h": [{"course": i["course"], "name": i["name"], "due": i["date"]} for i in soon],
+            "overdue": [{"course": i["course"], "name": i["name"], "due": i["date"]} for i in late],
+            "undated": [{"course": i["course"], "name": i["name"]} for i in undated],
+        }, indent=2))
+        return 0
+    print(day(now))
+    print()
+    if pick:
+        print(f"Your block: {pick['course']}, {pick['name']}, {clock(length)}")
+        print(f"Due {day(pick['due'])}. All in it needs {amount(pick)}.")
+        print(f"First step: {first_step(pick)}")
+    else:
+        print("Nothing on your calendar is due ahead of today, so no block.")
+        if undated:
+            print(f"{len(undated)} more have no date I can read, like {undated[0]['name']}.")
+    rest = [i for i in soon if i is not pick]
+    if rest:
+        print()
+        print("Also due in 48 hours:")
+        for i in rest:
+            print(f"  {day(i['due'])}  {i['course']}  {i['name']}")
+    if late:
+        print()
+        print(f"Past due and not marked done: {len(late)}. If one's in, run: usc done {selector(late[0], items)}")
+    if pick:
+        print()
+        print(f"Finished it? Run: usc done {selector(pick, items)}")
+    return 0
+
+
+def first_miss(items, have, now):
+    """The first deadline the hours can't reach, even when the week's total
+    fits: 8 hours due tomorrow is short on 14 free hours a week."""
+    needed = 0
+    for i in items:
+        needed += i["hours"]
+        days = (i["due"] - now).days + 1
+        if needed * 7 > have * days + EPSILON:
+            return {"item": i, "needed": round(needed, 2), "have": have * days / 7}
+    return None
+
+
+def week(hours, as_json):
+    if hours is not None:
+        if not 0 <= hours <= 168:
+            print("A week has 168 hours. Give a number from 0 to 168.", file=sys.stderr)
+            return 2
+        cfg = load_config()
+        cfg["week_hours"] = hours
+        CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG.write_text(json.dumps(cfg, indent=2))
+    items, undated = load_items()
+    if items is None:
+        return no_ledger()
+    now = load_coursework().today()
+    end = now + dt.timedelta(days=6)
+    due = [i for i in items if now <= i["due"] <= end]
+    next_week = [i for i in items if end < i["due"] <= end + dt.timedelta(days=7)]
+    late = [i for i in items if i["due"] < now]
+    need = round(sum(i["hours"] for i in due), 2)
+    have = week_hours()
+    miss = first_miss(due, have, now) if have is not None else None
+    if as_json:
+        row = lambda i: {"course": i["course"], "name": i["name"], "due": i["date"],
+                         "hours": i["hours"], "guess": i["guess"]}
+        print(json.dumps({
+            "from": now.isoformat(), "to": end.isoformat(), "need": need, "have": have,
+            "fits": None if have is None else (need <= have + EPSILON and miss is None),
+            "items": [row(i) for i in due], "next_week": [row(i) for i in next_week],
+            "overdue": [row(i) for i in late],
+            "undated": [{"course": i["course"], "name": i["name"]} for i in undated],
+            "tight": miss and {"name": miss["item"]["name"], "due": miss["item"]["date"],
+                               "needed": miss["needed"], "have": round(miss["have"], 2)},
+        }, indent=2))
+        return 0
+    print(f"The next 7 days, {day(now)} to {day(end)}")
+    print()
+    for i in due:
+        print(f"  {day(i['due'])}  {i['course']}  {i['name']}  {amount(i)}")
+    if not due:
+        print("  Nothing due.")
+    print()
+    print(f"This needs {need:g} hours.")
+    if have is None:
+        print("How many hours do you have outside class this week? Run: usc week --hours 15")
+    else:
+        print(f"You have {have:g} hours.")
+        if need > have + EPSILON:
+            print(f"It doesn't fit: you're short {round(need - have, 2):g} hours. What gets cut is your call.")
+        elif miss:
+            print(f"The total fits, but {miss['item']['name']} doesn't: everything through "
+                  f"{day(miss['item']['due'])} needs {miss['needed']:g} hours and you have about "
+                  f"{miss['have']:.1f} by then. Start early or cut something.")
+        else:
+            print(f"It fits, with {round(have - need, 2):g} hours left.")
+    if next_week:
+        print(f"Coming the week after: {len(next_week)} due, {round(sum(i['hours'] for i in next_week), 2):g} hours.")
+    if late:
+        print(f"Past due and not counted here: {len(late)}. If one's in, run: usc done {selector(late[0], items)}")
+    if undated:
+        print(f"Not counted, no date I can read: {len(undated)}, like {undated[0]['name']}. Dates look like 2026-11-06.")
+    print("This only counts what Hall knows. In-class work and syllabus-only dates can be missing. Add one: usc add 'FILM 101' 'Lab talk' 2026-11-06")
+    if any(i["guess"] for i in due):
+        print("~ means a guess from the kind of work. Fix one: usc hours "
+              + selector(next(i for i in due if i["guess"]), items) + " 3")
+    return 0
+
+
+def words(text):
+    return re.findall(r"\w+", text.lower())
+
+
+def find_one(said):
+    """The one unfinished item matching what the student typed, else None and a
+    line saying why. Whole words only: `usc done lab` closed "Collaboration
+    Essay" in review on 2026-11-05."""
+    items, _ = load_items()
+    if items is None:
+        no_ledger()
+        return None
+    asked = words(said)
+    if not asked:
+        print("Say which one, like: usc done 'Quiz 3'", file=sys.stderr)
+        return None
+    low = said.strip().lower()
+    found = [i for i in items if low in (visible(i["name"]).lower(), visible(f"{i['course']} {i['name']}").lower())]
+    if not found:
+        found = [i for i in items if set(asked) <= set(words(visible(f"{i['course']} {i['name']}")))]
+    if not found:
+        print(f"Nothing unfinished matches {said!r}. See the list: coursework due", file=sys.stderr)
+        return None
+    # A weekly "Response" repeats in one course. The soonest is the live one.
+    if len({(i["course"], visible(i["name"])) for i in found}) == 1:
+        return found[0]
+    print(f"{said!r} matches {len(found)} things. Say which:", file=sys.stderr)
+    for i in found:
+        print(f"  usc done {shlex.quote(visible(i['course'] + ' ' + i['name']))}", file=sys.stderr)
+    return None
+
+
+def changes(old, new, path=()):
+    """Every place two parsed ledgers differ."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        for key in set(old) | set(new):
+            if key not in old or key not in new:
+                yield path + (key,)
+            else:
+                yield from changes(old[key], new[key], path + (key,))
+    elif isinstance(old, list) and isinstance(new, list) and len(old) == len(new):
+        for n, (a, b) in enumerate(zip(old, new)):
+            yield from changes(a, b, path + (n,))
+    elif old != new:
+        yield path
+
+
+def walk(doc, path):
+    for step in path:
+        doc = doc[step]
+    return doc
+
+
+def only_changed(cw, old, new, item, key, value):
+    """True when `new` differs from `old` in one place: this field of this
+    unfinished row, in this course, with this due date."""
+    diff = list(changes(old, new))
+    if len(diff) != 1:
+        return False
+    path = diff[0]
+    if len(path) < 3 or path[-1] != key or path[-3] not in ("deliverables", "assignments"):
+        return False
+    row, course = walk(old, path[:-1]), walk(old, path[:-3])
+    return (isinstance(row, dict) and isinstance(course, dict)
+            and cw.jstr(cw.code_of(course)) == item["course"]
+            and cw.jstr(row.get("name")) == item["name"]
+            and cw.parse_date(row.get("due")) == item["due"]
+            and cw.jstr(cw.or_(row.get("status"), "todo")).lower() != "done"
+            and cw.jstr(walk(new, path)) == value)
+
+
+def edit_row(lines, start, key, value):
+    """A copy of the file's lines with one field of the row at `start` set."""
+    m = re.match(r"^(\s*)-(\s+)", lines[start])
+    field = len(m.group(1)) + 1 + len(m.group(2))
+    eol = "\r" if lines[start].endswith("\r") else ""
+    out = list(lines)
+    new = " " * field + f"{key}: {value}" + eol
+    last = start
+    for n in range(start + 1, len(lines)):
+        text = lines[n].strip()
+        if not text or text.startswith("#"):
+            continue  # a blank line or a comment doesn't end a row
+        indent = len(lines[n]) - len(lines[n].lstrip())
+        if indent < field:
+            break
+        if indent == field and re.match(rf"^{key}:", text):
+            out[n] = new
+            return out
+        last = n
+    out.insert(last + 1, new)
+    return out
+
+
+def edit_flow_row(line, key, value):
+    """A row written on one line, like { name: "A22", due: 2026-11-05, status: todo }.
+    Hand-kept ledgers use these. set_field parses the result before anything's written."""
+    field = re.compile(rf"(?<=[{{,\s]){key}:\s*(\"[^\"]*\"|'[^']*'|[^,}}]*?)(?=\s*[,}}])")
+    if field.search(line):
+        return field.sub(lambda _: f"{key}: {value}", line, count=1)
+    return re.sub(r"\s*\}", f", {key}: {value} }}", line, count=1)
+
+
+def write_ledger(path, text):
+    # Temp file then rename: a failed write can't leave half a ledger behind.
+    temp = path.with_name(f".{path.name}.usc-tmp")
+    temp.write_bytes(text.encode("utf-8", "surrogateescape"))
+    shutil.copymode(path, temp)
+    os.replace(temp, path)
+
+
+def set_field(item, key, value):
+    """Set one field of one row and leave every other byte of the file alone.
+
+    Each row with this name gets edited in memory and the result parsed back.
+    It's written only when exactly one row's edit changes that field and nothing
+    else, so a grading row, a repeat of the name, a note holding the word
+    "status" or an odd layout refuses instead of damaging the ledger. In review
+    on 2026-11-05 a plain line edit printed Done and left five valid ledgers
+    unparseable, and closed the wrong row in three more.
+    """
+    cw = load_coursework()
+    path = Path(item["file"])
+    text = path.read_bytes().decode("utf-8", "surrogateescape")
+    lines = text.split("\n")
+
+    def parse(body):
+        return cw.parse_yaml(body.replace("\r\n", "\n"), str(path))
+
+    old = parse(text)
+    name = re.escape(item["name"])
+    good = []
+    for n, line in enumerate(lines):
+        if re.match(rf"^\s*-\s*\{{\s*name:\s*[\"']?{name}[\"']?\s*,", line):
+            edited = edit_flow_row(line, key, value)
+            body = "\n".join(lines[:n] + [edited] + lines[n + 1:])
+        elif re.match(rf"^\s*-\s+name:\s*[\"']?{name}[\"']?\s*(#.*)?$", line):
+            body = "\n".join(edit_row(lines, n, key, value))
+        else:
+            continue
+        try:
+            if only_changed(cw, old, parse(body), item, key, value):
+                good.append(body)
+        except cw.LedgerError:
+            continue
+    if len(good) != 1:
+        return False
+    write_ledger(path, good[0])
+    return True
+
+
+def written(item, key, value):
+    if set_field(item, key, value):
+        return True
+    print(f"Couldn't change {item['name']!r} safely, so your ledger is unchanged. It's in {item['file']}.", file=sys.stderr)
+    return False
+
+
+def done(said):
+    item = find_one(said)
+    if not item:
+        return 1
+    if not written(item, "status", "done"):
+        return 1
+    print(f"Done: {item['course']}, {item['name']}, due {day(item['due'])}.")
+    return 0
+
+
+def hours(said, value):
+    try:
+        number = float(value)
+    except ValueError:
+        number = -1
+    # 0.01 floor: :g writes smaller numbers as 1e-05, which the ledger reads as text.
+    if not 0.01 <= number <= 168:
+        print("Give the hours as a number from 0.01 to 168, like: usc hours 'Quiz 3' 2", file=sys.stderr)
+        return 2
+    item = find_one(said)
+    if not item:
+        return 1
+    if not written(item, "hours", f"{number:g}"):
+        return 1
+    print(f"{item['course']}, {item['name']}: {number:g} hours.")
+    return 0
+
+
+def load_tool(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(ROOT / "bin" / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def add_row(path, name, due, kind, source):
+    """Add one deliverable, checked by parsing the result: the file has to read
+    back with exactly one more row and everything else the same."""
+    cw = load_coursework()
+    text = path.read_bytes().decode("utf-8", "surrogateescape")
+    eol = "\r\n" if "\r\n" in text else "\n"
+    lines = text.replace("\r\n", "\n").split("\n")
+    title = name.replace('"', "'").replace("\\", "/")
+    row = [f'  - name: "{title}"', f"    due: {due}", f"    type: {kind}", "    status: todo", f'    source: "{source}"']
+    # A row added at the top level of semester.yml lands on no course, and a new
+    # deliverables key would hide a course's assignments list.
+    start = cw.parse_yaml(text.replace("\r\n", "\n"), str(path))
+    if not isinstance(start, dict) or "courses" in start or ("assignments" in start and "deliverables" not in start):
+        return False
+    at = None
+    for n, line in enumerate(lines):
+        if re.match(r"^deliverables:\s*\[\s*\]\s*(#.*)?$", line):
+            lines[n] = "deliverables:"
+            at = n + 1
+            break
+        if re.match(r"^deliverables:\s*(#.*)?$", line):
+            at = last = n + 1
+            for m in range(n + 1, len(lines)):
+                body = lines[m].strip()
+                if body and not lines[m].startswith((" ", "-", "#")):
+                    break
+                if body and not body.startswith("#"):
+                    last = m + 1
+            at = last
+            break
+    if at is None:
+        lines = [l for l in lines]
+        while lines and not lines[-1].strip():
+            lines.pop()
+        lines += ["deliverables:"]
+        at = len(lines)
+        lines.append("")
+    new = "\n".join(lines[:at] + row + lines[at:])
+    try:
+        old_doc, new_doc = cw.parse_yaml(text.replace("\r\n", "\n"), str(path)), cw.parse_yaml(new, str(path))
+    except cw.LedgerError:
+        return False
+    if not isinstance(new_doc, dict):
+        return False
+    before = old_doc.get("deliverables") or [] if isinstance(old_doc, dict) else []
+    after = new_doc.get("deliverables") or []
+    if after[:-1] != before or {k: v for k, v in new_doc.items() if k != "deliverables"} != \
+            {k: v for k, v in old_doc.items() if k != "deliverables"} or after[-1].get("name") != title:
+        return False
+    write_ledger(path, new.replace("\n", eol))
+    return True
+
+
+def add(course, name, date):
+    cw = load_coursework()
+    if not os.path.exists(cw.DIR):
+        return no_ledger()
+    if not cw.parse_date(date):
+        print("Dates look like 2026-11-06.", file=sys.stderr)
+        return 2
+    if not visible(name).strip():
+        print("Say what it's called, like: usc add 'FILM 101' 'Lab talk' 2026-11-06", file=sys.stderr)
+        return 2
+    _, courses = cw.load_ledger()
+    target = cw.find_course(courses, course)
+    if not target:
+        print(f"No course matches {course!r}. Yours: " + ", ".join(cw.jstr(cw.code_of(c)) for c in courses), file=sys.stderr)
+        return 1
+    shared = load_tool("chewbacca-usc")
+    today_text = cw.today().isoformat()
+    if not add_row(Path(target["_file"]), visible(name).strip(), date, shared.item_kind(name), f"added by you, {today_text}"):
+        print(f"Couldn't add it safely, so your ledger is unchanged. It's in {target['_file']}.", file=sys.stderr)
+        return 1
+    print(f"Added: {cw.jstr(cw.code_of(target))}, {visible(name).strip()}, due {day(cw.parse_date(date))}.")
+    return 0
+
+
+# Lockin never touches a course file that already exists, so a quiz posted in
+# week 6 never reached the ledger, and a dropbox handed in stayed open: A22 and
+# A23 showed as due on 2026-11-05 while Brightspace had both as submitted.
+SYNC_DAYS = 120  # lockin's own window
+
+
+def sync(apply):
+    shared, cw = load_tool("chewbacca-usc"), load_coursework()
+    if not os.path.exists(cw.DIR):
+        return no_ledger()
+    reader = load_tool("brightspace")
+    bs = shared.load_tool("brightspace-sync")
+    try:
+        calendar = bs.due_items(bs.Client(), SYNC_DAYS)
+    except bs.Stop as e:
+        print(f"Couldn't read Brightspace: {visible(str(e))} Run: usc setup", file=sys.stderr)
+        return 3
+    run = subprocess.run([sys.executable, str(ROOT / "bin" / "brightspace"), "due", "--json", "--days", str(SYNC_DAYS)],
+                         capture_output=True, text=True)
+    try:
+        rows = json.loads(run.stdout)
+    except ValueError:
+        rows = None
+    if rows is None:
+        print("Couldn't read dropboxes, so nothing gets marked finished this time.")
+        rows = []
+    _, courses = cw.load_ledger()
+    now = cw.today().isoformat()
+
+    def course_of(code):
+        """Exact first. A prefix ("BISC 101" for "BISC 101Lxg") only when it's the
+        one course that fits, so a write can't land on a look-alike course."""
+        wanted = re.sub(r"[^a-z0-9]", "", code.lower())
+        if not wanted:
+            return None
+        keyed = [(re.sub(r"[^a-z0-9]", "", cw.jstr(cw.code_of(c)).lower()), c) for c in courses]
+        exact = [c for have, c in keyed if have == wanted]
+        if exact:
+            return exact[0] if len(exact) == 1 else None
+        close = [c for have, c in keyed if have and (have.startswith(wanted) or wanted.startswith(have))]
+        return close[0] if len(close) == 1 else None
+
+    def local_day(stamp):
+        """Brightspace's dropbox dates are UTC: 06:59Z on the 29th is the 28th here."""
+        return dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone().date()
+
+    def names_in(c):
+        got = cw.or_(cw.get(c, "deliverables"), cw.get(c, "assignments"), [])
+        return [cw.jstr(r.get("name")) for r in got if isinstance(r, dict)] if isinstance(got, list) else []
+
+    found, skipped, seen = [], [], set()
+    for code, title, due in [(r["course"].replace("-", " "), r["title"], r["due"][:10]) for r in calendar] + \
+            [(r["course"], r["name"], local_day(r["due"]).isoformat()) for r in rows
+             if local_day(r["due"]).isoformat() >= now and r.get("submitted") is not True]:
+        title = visible(title)
+        if (code, " ".join(words(title))) in seen or shared.item_kind(title) == "event":
+            continue
+        seen.add((code, " ".join(words(title))))
+        c = course_of(code)
+        if c is None:
+            if code not in skipped:
+                skipped.append(code)
+        elif not reader.in_ledger(title, names_in(c)):
+            found.append((c, title, due))
+    items, _ = load_items()
+    closing, unsure = [], []
+    for r in rows:
+        if r.get("submitted") is True:
+            want = " ".join(words(visible(r["name"])))
+            c = course_of(r["course"])
+            match = [i for i in items if c is not None and i["course"] == cw.jstr(cw.code_of(c))
+                     and " ".join(words(visible(i["name"]))) == want]
+            # The same title can come back each week, so the date has to match too.
+            same_day = [i for i in match if i["due"] == local_day(r["due"])]
+            if len(same_day) == 1 and same_day[0] not in closing:
+                closing.append(same_day[0])
+            elif match and not same_day:
+                unsure.append((match[0], r["name"]))
+
+    if found:
+        print("New on Brightspace:")
+    for c, title, due in found:
+        print(f"  {day(cw.parse_date(due))}  {cw.jstr(cw.code_of(c))}  {title}")
+    if closing:
+        print("Submitted on Brightspace, still open here:")
+    for i in closing:
+        print(f"  {i['course']}  {i['name']}")
+    if unsure:
+        print("Submitted on Brightspace, but the due date doesn't match, so I left these alone:")
+    for i, _ in unsure:
+        print(f"  {i['course']}  {i['name']}, due {day(i['due'])} here. If it's finished: usc done {selector(i, items)}")
+    if skipped:
+        print("No single ledger file for: " + ", ".join(skipped) + ". Run: usc lockin --apply")
+    if not found and not closing:
+        print("Your ledger already matches Brightspace.")
+        return 0
+    if not apply:
+        print("Nothing written. Save it: usc sync --apply")
+        return 0
+    failed = 0
+    for c, title, due in found:
+        if not add_row(Path(c["_file"]), title, due, shared.item_kind(title), f"Brightspace, read {now}"):
+            failed += 1
+    for i in closing:
+        if not set_field(i, "status", "done"):
+            failed += 1
+    print(f"Saved {len(found) + len(closing) - failed} change(s)." + (f" {failed} couldn't be changed safely, so those rows are as they were." if failed else ""))
+    return 1 if failed else 0
+
+
+def keychain_note():
+    """macOS guards Chrome's sign-in behind its own dialog the first time. The
+    Mac password prompt reads as an attack if nothing said it was coming."""
+    if os.environ.get("BRIGHTSPACE_FIXTURE"):
+        return
+    stamp = CONFIG.parent / "keychain-note-shown"
+    if stamp.exists():
+        return
+    # Allow, never Always Allow: that key unlocks every cookie and password Chrome
+    # has, so a standing grant is more than one student's Brightspace needs.
+    print("macOS may ask for your Mac password to open Chrome's saved sign-ins. That key covers all of Chrome's cookies "
+          "and passwords. Hall only reads your Brightspace sign-in and keeps it on this Mac. Click Allow, not Always Allow, "
+          "so it asks again each time. Click Deny if you'd rather not.", flush=True)
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    stamp.touch()
+
+
+def setup():
+    keychain_note()
+    bs = load_tool("chewbacca-usc").load_tool("brightspace-sync")
+    try:
+        found = bs.courses(bs.Client())
+    except bs.Stop:
+        return None  # lockin owns the sign-in flow
+    print(f"Brightspace is signed in, {len(found)} course section(s). Next: usc lockin")
+    return 0
+
+
+def own(cmd, args, as_json):
+    if cmd == "today" and not args:
+        return today(as_json)
+    if cmd == "week":
+        if not args:
+            return week(None, as_json)
+        if len(args) == 2 and args[0] == "--hours":
+            try:
+                return week(float(args[1]), as_json)
+            except ValueError:
+                pass
+        print("Run: usc week, or usc week --hours 15", file=sys.stderr)
+        return 2
+    if cmd == "done" and len(args) == 1:
+        return done(args[0])
+    if cmd == "hours" and len(args) == 2:
+        return hours(args[0], args[1])
+    if cmd == "add" and len(args) == 3:
+        return add(*args)
+    if cmd == "sync" and args in ([], ["--apply"]):
+        return sync(bool(args))
+    if cmd == "setup" and not args:
+        result = setup()
+        if result is None:
+            shared(["lockin"])
+        return result
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+def shared(argv):
+    os.execv(sys.executable, [sys.executable, str(ROOT / "bin" / "chewbacca-usc")] + argv)
+
+
+class Printable:
+    """Every line this prints passes through here. Titles come from Brightspace
+    and ledgers, so an escape sequence in one could rewrite the terminal or its
+    clipboard. The ledger keeps the raw text, so edits still find the row."""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def write(self, text):
+        return self.stream.write(visible(text))
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+def main():
+    sys.stdout, sys.stderr = Printable(sys.stdout), Printable(sys.stderr)
+    argv = sys.argv[1:]
+    args = [a for a in argv if a != "--json"]
+    if args[:1] in (["-h"], ["--help"]):
+        # flush: execv replaces this process, and a piped buffer dies with it.
+        print(__doc__.strip().split("\n\n")[1], end="\n\n", flush=True)
+        shared(argv)
+    # Plain `usc` is today: the old day screen needs the api engine, which Hall
+    # doesn't ship, so `usc --hall parkside` printed "no answer (IndexError)" for
+    # lunch on a real run, 2026-11-05.
+    if "--hall" in args:
+        print("Dining menus aren't in Hall yet.", file=sys.stderr)
+        return 2
+    cmd = args[0] if args else "today"
+    if cmd == "lockin" or cmd == "grades":
+        keychain_note()
+    if cmd not in OWN:
+        shared(argv)
+    if "-h" in args or "--help" in args:
+        print(__doc__.strip().split("\n\n")[1])
+        return 0
+    try:
+        return own(cmd, args[1:], "--json" in argv)
+    except Exception as e:  # a ledger typo reads as one line, never a traceback
+        if type(e).__name__ != "LedgerError":
+            raise
+        print(f"Your ledger has a problem: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

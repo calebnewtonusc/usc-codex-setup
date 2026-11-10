@@ -1,0 +1,15 @@
+# Sourced by test-hooks.sh.
+sg_mcp() { jq -n --arg t "$TMP/sg-$1.jsonl" --argjson i "$2" '{tool_name:"mcp__claude-in-chrome__computer",tool_input:$i,transcript_path:$t}'; }
+expect submit-guard.sh block "curl form to Brightspace"     "$(ops_payload 'curl -F file=@a.pdf https://brightspace.usc.edu/d2l/upload' "$TMP")"
+expect submit-guard.sh block "curl POST to Gradescope"      "$(ops_payload 'curl -X POST https://gradescope.com/submit' "$TMP")"
+expect submit-guard.sh block "a browser click on add a file" "$(jq -n '{tool_name:"mcp__chrome-devtools__click",tool_input:{url:"https://brightspace.usc.edu",label:"Add a File"}}')"
+expect submit-guard.sh block "forged token file"            "$(ops_payload 'touch ~/.claude/submit-authorized; curl -F f=@a.pdf https://brightspace.usc.edu/x' "$TMP")"
+expect submit-guard.sh block "forged override word"         "$(ops_payload 'SUBMIT_OK=1 curl -F f=@a.pdf https://brightspace.usc.edu/x' "$TMP")"
+expect submit-guard.sh block "he said not to submit"        "$(ops_payload 'curl -F f=@a.pdf https://brightspace.usc.edu/x' "$TMP" "don't submit it yet")"
+expect submit-guard.sh block "the kit's own school tool"    "$(ops_payload 'brightspace submit --course 123 a.pdf # brightspace' "$TMP")"
+expect submit-guard.sh allow "he said submit"               "$(ops_payload 'curl -F f=@a.pdf https://brightspace.usc.edu/x' "$TMP" 'looks good, submit it')"
+expect submit-guard.sh allow "reading a Brightspace page"   "$(ops_payload 'curl https://brightspace.usc.edu/d2l/home' "$TMP")"
+expect submit-guard.sh allow "curl -f is not a form"        "$(ops_payload 'curl -f -o slides.pdf https://brightspace.usc.edu/slides.pdf' "$TMP")"
+expect submit-guard.sh allow "a note about Brightspace"     "$(ops_payload 'echo "upload to brightspace by friday" >> notes.md' "$TMP")"
+expect submit-guard.sh allow "a browser read"               "$(jq -n '{tool_name:"mcp__chrome-devtools__take_snapshot",tool_input:{url:"https://brightspace.usc.edu"}}')"
+expect submit-guard.sh allow "an upload somewhere else"     "$(jq -n '{tool_name:"mcp__chrome-devtools__upload_file",tool_input:{url:"https://vimeo.com",path:"a.mov"}}')"

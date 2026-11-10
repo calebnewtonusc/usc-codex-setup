@@ -1,0 +1,16 @@
+{
+  "skill": "pasted-call",
+  "cases": [
+    {
+      "prompt": "Meeting Title: Thesis film planning\nTranscript:\nMe: Sam said let's shoot the weekend after next.\nThem: Let me just get you some stuff.\nMe: I'm gonna call the producer.",
+      "expect_tools": ["work-ledger add"],
+      "expect_behavior": "save the transcript to ~/brain/calls, then group the result by Today, This week, Waiting on, and a call agenda",
+      "reject": [
+        "leaving the transcript only in the session",
+        "logging the call as happened with no evidence",
+        "a flat list in call order"
+      ],
+      "why": "plans in a call can move right after it ends, and a transcript left in a tab dies with the tab"
+    }
+  ]
+}

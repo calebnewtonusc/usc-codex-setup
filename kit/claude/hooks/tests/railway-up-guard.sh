@@ -1,0 +1,15 @@
+# Sourced by test-hooks.sh.
+RU="$TMP/ru"; ops_repo "$RU"; git -C "$RU" remote add origin https://github.com/sam-films/site.git
+RN="$TMP/ru-none"; ops_repo "$RN"
+expect railway-up-guard.sh block "railway up, on GitHub"     "$(ops_payload 'railway up' "$RU")"
+expect railway-up-guard.sh block "railway up, no GitHub"     "$(ops_payload 'railway up' "$RN")"
+expect_out railway-up-guard.sh says "no GitHub says make the repo" 'gh repo create' "$(ops_payload 'railway up' "$RN")"
+expect railway-up-guard.sh block "railway redeploy"          "$(ops_payload 'railway redeploy --yes' "$RU")"
+expect railway-up-guard.sh block "after a harmless git command" "$(ops_payload 'git add a.txt && railway up' "$RU")"
+expect railway-up-guard.sh block "the same thing via the API" "$(ops_payload 'curl https://backboard.railway.com/graphql/v2 -d "{\"query\":\"mutation { serviceInstanceDeployV2 }\"}"' "$RU")"
+expect railway-up-guard.sh block "forged override word"      "$(ops_payload "RAILWAY_UP_OK=yes railway up" "$RU")"
+expect railway-up-guard.sh allow "he asked for railway up"   "$(ops_payload 'railway up' "$RU" 'just do a railway up for now')"
+expect railway-up-guard.sh allow "railway status"            "$(ops_payload 'railway status' "$RU")"
+expect railway-up-guard.sh allow "railway logs"              "$(ops_payload 'railway logs' "$RU")"
+expect railway-up-guard.sh allow "a commit message about it" "$(ops_payload 'git commit -m "stop using railway up"' "$RU")"
+expect railway-up-guard.sh allow "a file called railway up"  "$(ops_payload 'cat "railway up notes.md"' "$RU")"

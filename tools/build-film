@@ -1,0 +1,23 @@
+#!/bin/bash
+# Build bin/lib/hall_film.bin from bin/lib/hall_film.swift: one file that runs on
+# Apple Silicon and Intel, back to macOS 12. Students never run this, they get
+# the built file, since compiling on their Mac is slow and can fail.
+#
+# It builds in an empty temp folder under a neutral name, so no path from this
+# Mac lands in the binary. tests/hall_film.sh fails if the source and the built
+# file drift apart, or if a home path shows up in it.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+cp "$ROOT/bin/lib/hall_film.swift" "$TMP/main.swift"
+cd "$TMP"
+for arch in arm64 x86_64; do
+  /usr/bin/xcrun swiftc -O -suppress-warnings -gnone -file-compilation-dir . -module-name hall_film \
+    -target "$arch-apple-macos12" main.swift -o "hall_film.$arch"
+done
+/usr/bin/lipo -create hall_film.arm64 hall_film.x86_64 -output hall_film
+cp hall_film "$ROOT/bin/lib/hall_film.bin"
+chmod +x "$ROOT/bin/lib/hall_film.bin"
+/usr/bin/shasum -a 256 "$ROOT/bin/lib/hall_film.swift" | cut -d' ' -f1 > "$ROOT/bin/lib/hall_film.bin.source"
+ls -la "$ROOT/bin/lib/hall_film.bin"

@@ -1,0 +1,5 @@
+#!/usr/bin/env python3
+"""Validate portable UX maps, suggest routes, and keep local evidence receipts."""
+import runpy
+from pathlib import Path
+runpy.run_path(str(Path(__file__).resolve().parent / "lib" / "ux_learning.py"), run_name="__main__")

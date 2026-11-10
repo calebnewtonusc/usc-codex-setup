@@ -1,0 +1,21 @@
+{
+  "skill": "welcome",
+  "cases": [
+    {
+      "prompt": "Hi, my grandson just installed you on my computer",
+      "expect_behavior": "two-sentence hello, then the first screen of tappable questions; no feature list, no reading private data"
+    },
+    {
+      "prompt": "Skip that one",
+      "expect_behavior": "take the safe default for that question and move to the next screen"
+    },
+    {
+      "prompt": "Can you talk to me shorter from now on?",
+      "expect_behavior": "change that one line in ~/brain/ME.md and follow it from the next reply"
+    },
+    {
+      "prompt": "I only want help writing letters",
+      "expect_behavior": "save that goal and ask for no macOS permission, since that goal needs none"
+    }
+  ]
+}

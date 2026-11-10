@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""skill-refs-check: find dangling paths, dead tools and bad frontmatter in skills.
+
+A skill that names a file that isn't there, or a tool that doesn't exist, sends the
+agent reading it down a dead end, and nothing fails when it happens. This reads every
+SKILL.md and reports:
+
+  frontmatter  no frontmatter, no description, or a name that doesn't match the folder
+  path         references/x.md or scripts/x that isn't in the skill's folder
+  dead         a word this kit doesn't have (see --dead)
+
+    skill-refs-check                  check ~/.claude/skills
+    skill-refs-check path/to/skills   check another folder of skills
+
+Prints file:line: category: problem, and exits 1 on any finding. No network and no
+PATH lookups, so the same files give the same answer on every Mac.
+"""
+import argparse
+import os
+import re
+import sys
+
+LOCAL_PATH = re.compile(r"`((?:references|scripts|templates|data)/\w[\w./-]*)`")
+# Tools from the setup this kit came from. A skill naming one is telling the agent to run nothing.
+DEAD = re.compile(r"\b(chewbacca|chewie|hookd|superassistant|kyber-surfaces|mac-db)\b|~/\.chewbacca|\bjev-browse\b")
+
+
+def check_skill(folder):
+    problems = []
+    path = os.path.join(folder, "SKILL.md")
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        text = fh.read()
+    head = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    if not head:
+        problems.append((path, 1, "frontmatter", "no frontmatter"))
+    else:
+        name = re.search(r"^name:\s*(.+)$", head.group(1), re.M)
+        if not re.search(r"^description:", head.group(1), re.M):
+            problems.append((path, 1, "frontmatter", "no description"))
+        if name and name.group(1).strip().strip('"') != os.path.basename(folder):
+            problems.append((path, 1, "frontmatter", f"name {name.group(1).strip()} isn't the folder name"))
+    for n, line in enumerate(text.split("\n"), 1):
+        for rel in LOCAL_PATH.findall(line):
+            if not os.path.exists(os.path.join(folder, rel)):
+                problems.append((path, n, "path", f"{rel} isn't in this skill"))
+        hit = DEAD.search(line)
+        if hit:
+            problems.append((path, n, "dead", hit.group(0)))
+    return problems
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="skill-refs-check", description=__doc__.splitlines()[0])
+    ap.add_argument("root", nargs="?", default=os.path.expanduser("~/.claude/skills"))
+    a = ap.parse_args(argv)
+    if not os.path.isdir(a.root):
+        print(f"skill-refs-check: no such folder: {a.root}", file=sys.stderr)
+        return 2
+    found, checked = [], 0
+    for name in sorted(os.listdir(a.root)):
+        folder = os.path.join(a.root, name)
+        if os.path.isfile(os.path.join(folder, "SKILL.md")):
+            checked += 1
+            found += check_skill(folder)
+    for path, n, kind, what in found:
+        print(f"{path}:{n}: {kind}: {what}")
+    print(f"{checked} skills, {len(found)} problem(s)")
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

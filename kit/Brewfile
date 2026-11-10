@@ -1,0 +1,24 @@
+# The tools. Film first, then what Claude uses to build and read things.
+# Film and video
+brew "ffmpeg"
+brew "yt-dlp"
+brew "mediainfo"
+brew "exiftool"
+brew "imagemagick"
+brew "whisper-cpp"
+cask "iina"
+cask "handbrake-app"
+# Building
+brew "git"
+brew "gh"
+brew "jq"
+brew "node"
+brew "uv"
+brew "ripgrep"
+brew "pandoc"
+cask "visual-studio-code"
+cask "google-chrome"
+# Claude's eyes and reading
+tap "steipete/tap"
+brew "steipete/tap/peekaboo"
+brew "steipete/tap/summarize"

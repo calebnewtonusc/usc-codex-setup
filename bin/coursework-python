@@ -1,0 +1,1134 @@
+#!/usr/bin/python3
+"""coursework, on the python3 every Mac ships with.
+
+A line-for-line port of bin/coursework (Node) so a student's Mac with no Node
+can still read its ledger. Same commands, same flags, same output, same exit
+codes: tests/coursework_parity.sh runs both against the same ledgers and
+fails on any difference. bin/coursework stays the copy shared with Chewbacca;
+this file is Hall's own.
+
+  coursework due [--days 14]        what is due, soonest first
+  coursework today                  today's classes and today's deadlines
+  coursework week                   the next seven days, day by day
+  coursework attendance [course]    absences used against the budget
+  coursework grade [course]         weighted standing and what is left
+  coursework policy <course> [key]  late | attendance | exams | grading
+  coursework ics [--out file.ics]   every deadline as a calendar file
+  coursework show [course]          meetings, office hours, attendance, grading
+  coursework check                  validate the ledger, loudly
+
+This tool never writes to the ledger. The one exception is `ics`, which
+writes a calendar file somewhere else entirely.
+
+Runs on /usr/bin/python3 3.9: no match statements, no `X | None`.
+"""
+
+import datetime as dt
+import json
+import math
+import os
+import re
+import sys
+from decimal import ROUND_HALF_UP, Decimal
+
+DIR = os.environ.get("COURSEWORK_DIR") or os.path.join(os.path.expanduser("~"), "coursework")
+TTY = sys.stdout.isatty()
+
+
+def _tint(code):
+    return lambda s: "\x1b[%sm%s\x1b[0m" % (code, s) if TTY else s
+
+
+DIM, BOLD, RED, YELLOW, GREEN = _tint("2"), _tint("1"), _tint("31"), _tint("33"), _tint("32")
+
+
+class LedgerError(Exception):
+    """A ledger or usage error: a sentence for the person, not a trace."""
+
+
+# ── JavaScript semantics the Node copy relies on ─────────────────────────────
+# Parity means matching how Node coerces, not how Python would. An empty list
+# is truthy in JS, 50.0 prints as 50, String(null) is "null".
+
+UNDEF = object()
+
+
+def truthy(v):
+    if v is None or v is UNDEF or v is False:
+        return False
+    if isinstance(v, bool):
+        return True
+    if isinstance(v, (int, float)):
+        return not (v == 0 or (isinstance(v, float) and math.isnan(v)))
+    if isinstance(v, str):
+        return v != ""
+    return True
+
+
+def jstr(v):
+    if v is None:
+        return "null"
+    if v is UNDEF:
+        return "undefined"
+    if v is True:
+        return "true"
+    if v is False:
+        return "false"
+    if isinstance(v, float):
+        if math.isnan(v):
+            return "NaN"
+        if math.isinf(v):
+            return "Infinity" if v > 0 else "-Infinity"
+        if v == int(v) and abs(v) < 1e21:
+            return str(int(v))
+        return repr(v)
+    if isinstance(v, list):
+        return ",".join("" if x is None else jstr(x) for x in v)
+    if isinstance(v, dict):
+        return "[object Object]"
+    return str(v)
+
+
+def get(obj, key):
+    """obj.key in JS: undefined (None here) for anything that isn't a map."""
+    if isinstance(obj, dict):
+        return obj.get(key)
+    return None
+
+
+def or_(*vals):
+    """a || b || c."""
+    for v in vals[:-1]:
+        if truthy(v):
+            return v
+    return vals[-1]
+
+
+def to_fixed(x, digits):
+    """Number.prototype.toFixed: ties go away from zero, on the exact double."""
+    q = Decimal(1).scaleb(-digits)
+    out = Decimal(x).quantize(q, rounding=ROUND_HALF_UP)
+    s = format(out, "f")
+    if s.startswith("-") and Decimal(s) == 0:
+        s = s[1:]
+    return s
+
+
+def js_number(s):
+    s = str(s).strip()
+    if s == "":
+        return 0
+    if re.fullmatch(r"[+-]?Infinity", s):
+        return float("-inf") if s.startswith("-") else float("inf")
+    if re.fullmatch(r"0[xX][0-9a-fA-F]+", s):
+        return int(s, 16)
+    if re.fullmatch(r"0[oO][0-7]+", s):
+        return int(s, 8)
+    if re.fullmatch(r"0[bB][01]+", s):
+        return int(s, 2)
+    if re.fullmatch(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?", s, re.A):
+        f = float(s)
+        return int(f) if f == int(f) and "e" not in s.lower() and "." not in s else f
+    return float("nan")
+
+
+def num(v):
+    """Arithmetic operand: the ledger's numbers, with null as 0."""
+    if v is None or v is False:
+        return 0
+    if v is True:
+        return 1
+    if isinstance(v, (int, float)):
+        return v
+    n = js_number(v)
+    return n
+
+
+def plain(v):
+    """Ready for json.dumps the way JSON.stringify writes it."""
+    if isinstance(v, dict):
+        return {k: plain(x) for k, x in v.items() if x is not UNDEF}
+    if isinstance(v, list):
+        return [None if x is UNDEF else plain(x) for x in v]
+    if isinstance(v, float):
+        if math.isnan(v) or math.isinf(v):
+            return None
+        if v == int(v) and abs(v) < 1e21:
+            return int(v)
+    if isinstance(v, dt.date):
+        # A Date serializes as the UTC instant of local midnight.
+        local = dt.datetime(v.year, v.month, v.day).astimezone()
+        u = local.astimezone(dt.timezone.utc)
+        return u.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    return v
+
+
+def dumps(v):
+    return json.dumps(plain(v), indent=2, ensure_ascii=False)
+
+
+# ── A deliberately small YAML subset ─────────────────────────────────────────
+# Maps, lists, scalars, inline {a: 1} and [a, b], comments, quotes, block
+# scalars. Parse errors carry the line number, because a silent misparse is
+# how a deadline goes missing.
+
+RAW_LINES = []
+KEY_LINE = re.compile(r"([A-Za-z0-9_.\- ]+):(?:\s+(.*))?")
+JS_WS = " \t\n\r\x0b\x0c ﻿                　"
+
+
+def trim(s):
+    return s.strip(JS_WS)
+
+
+def trim_start(s):
+    return s.lstrip(JS_WS)
+
+
+def err(file, line, msg):
+    return LedgerError("%s:%s: %s" % (os.path.basename(file), line, msg))
+
+
+def parse_yaml(text, file):
+    global RAW_LINES
+    if text.startswith("﻿"):
+        text = text[1:]
+    lines = text.split("\n")
+    RAW_LINES = lines
+    rows = []
+    for i, raw in enumerate(lines):
+        stripped = strip_comment(raw)
+        if not trim(stripped):
+            continue
+        indent = len(stripped) - len(trim_start(stripped))
+        rows.append({"indent": indent, "text": trim(stripped), "line": i + 1})
+    join_flow_rows(rows, file)
+    value, _ = parse_block(rows, 0, len(rows), rows[0]["indent"] if rows else 0, file)
+    return value
+
+
+def flow_depth(text):
+    depth = 0
+    quote = None
+    for i, ch in enumerate(text):
+        if quote:
+            if ch == quote and (text[i - 1] if i else "") != "\\":
+                quote = None
+            continue
+        if ch in "\"'":
+            # An apostrophe inside a bare word ("Mrs. O'Neil") is not a quote.
+            if ch == "'" and i and re.match(r"\w", text[i - 1], re.ASCII):
+                continue
+            quote = ch
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+    return depth
+
+
+def join_flow_rows(rows, file):
+    i = 0
+    while i < len(rows):
+        depth = flow_depth(rows[i]["text"])
+        if depth <= 0:
+            i += 1
+            continue
+        j = i + 1
+        while depth > 0 and j < len(rows):
+            nxt = rows[j]["text"]
+            sep = " " if re.search(r"[{\[,]$", rows[i]["text"]) or re.match(r"[}\]]", nxt) else ", "
+            rows[i]["text"] += sep + nxt
+            depth += flow_depth(nxt)
+            j += 1
+        if depth > 0:
+            raise err(file, rows[i]["line"], "a { or [ here is never closed")
+        del rows[i + 1:j]
+        i += 1
+
+
+def strip_comment(s):
+    out = []
+    quote = None
+    for i, ch in enumerate(s):
+        if quote:
+            out.append(ch)
+            if ch == quote and (s[i - 1] if i else "") != "\\":
+                quote = None
+            continue
+        if ch in "\"'":
+            quote = ch
+            out.append(ch)
+            continue
+        if ch == "#" and (i == 0 or s[i - 1].isspace()):
+            break
+        out.append(ch)
+    return re.sub(r"\s+$", "", "".join(out))
+
+
+def is_list_row(text):
+    return text.startswith("- ") or text == "-"
+
+
+def parse_block(rows, start, end, indent, file):
+    if start >= end:
+        return None, start
+    if is_list_row(rows[start]["text"]):
+        return parse_list(rows, start, end, indent, file)
+    return parse_map(rows, start, end, indent, file)
+
+
+def parse_map(rows, start, end, indent, file):
+    m_out = {}
+    i = start
+    while i < end and rows[i]["indent"] >= indent:
+        if rows[i]["indent"] > indent:
+            raise err(file, rows[i]["line"], "unexpected indentation")
+        text, line = rows[i]["text"], rows[i]["line"]
+        m = KEY_LINE.fullmatch(text)
+        if not m:
+            raise err(file, line, 'expected "key: value", got "%s"' % text)
+        key = trim(m.group(1))
+        # A second `deliverables:` silently replaced the first list (break-it,
+        # 2026-10-19). A repeated key is an error.
+        if key in m_out:
+            raise err(file, line, '"%s" appears twice in the same block; merge them' % key)
+        inline = trim(m.group(2) or "")
+        block = re.fullmatch(r"([>|])([-+]?)", inline)
+        if block:
+            value, last_line = read_block(line, indent, block.group(1) == ">", block.group(2) != "+")
+            m_out[key] = value
+            i += 1
+            while i < end and rows[i]["line"] <= last_line:
+                i += 1
+            continue
+        if inline:
+            m_out[key] = scalar(inline, file, line)
+            i += 1
+            continue
+        j = i + 1
+        while j < end and (
+            rows[j]["indent"] > indent
+            or (rows[j]["indent"] == indent and rows[j]["text"].startswith("-"))
+        ):
+            j += 1
+        if j == i + 1:
+            m_out[key] = None
+        else:
+            m_out[key], _ = parse_block(rows, i + 1, j, rows[i + 1]["indent"], file)
+        i = j
+    return m_out, i
+
+
+def read_block(after_line, parent_indent, folded, chomp):
+    """Reads raw lines, not the comment-stripped rows: a "#" inside prose is a
+    hash, not a comment."""
+    out = []
+    last = after_line
+    block_indent = None
+    for i in range(after_line, len(RAW_LINES)):
+        raw = RAW_LINES[i]
+        if not trim(raw):
+            if block_indent is None:
+                continue
+            out.append("")
+            last = i + 1
+            continue
+        ind = len(raw) - len(trim_start(raw))
+        if ind <= parent_indent:
+            break
+        if block_indent is None:
+            block_indent = ind
+        out.append(raw[block_indent:])
+        last = i + 1
+    if folded:
+        paras, cur = [], []
+        for line in out:
+            if not trim(line):
+                if cur:
+                    paras.append(" ".join(cur))
+                cur = []
+            else:
+                cur.append(trim(line))
+        if cur:
+            paras.append(" ".join(cur))
+        text = "\n\n".join(paras)
+    else:
+        text = "\n".join(out)
+    if chomp:
+        text = re.sub(r"\n+$", "", text)
+    return text, last
+
+
+def parse_list(rows, start, end, indent, file):
+    out = []
+    i = start
+    while i < end and rows[i]["indent"] == indent and rows[i]["text"].startswith("-"):
+        text, line = rows[i]["text"], rows[i]["line"]
+        rest = "" if text == "-" else trim(text[2:])
+        j = i + 1
+        while j < end and rows[j]["indent"] > indent:
+            j += 1
+        if rest and re.match(r"[A-Za-z0-9_.\- ]+:(\s|$)", rest) and not rest.startswith("{"):
+            sub = [{"indent": indent + 2, "text": rest, "line": line}] + rows[i + 1:j]
+            value, _ = parse_map(sub, 0, len(sub), indent + 2, file)
+            out.append(value)
+        elif rest:
+            out.append(scalar(rest, file, line))
+        elif j > i + 1:
+            value, _ = parse_block(rows, i + 1, j, rows[i + 1]["indent"], file)
+            out.append(value)
+        else:
+            out.append(None)
+        i = j
+    return out, i
+
+
+def scalar(s, file, line):
+    if s.startswith("{") and s.endswith("}"):
+        out = {}
+        for part in split_top(s[1:-1]):
+            if not trim(part):
+                continue
+            idx = part.find(":")
+            if idx == -1:
+                raise err(file, line, 'bad inline map near "%s"' % trim(part))
+            out[trim(part[:idx])] = scalar(trim(part[idx + 1:]), file, line)
+        return out
+    if s.startswith("[") and s.endswith("]"):
+        return [scalar(p, file, line) for p in (trim(x) for x in split_top(s[1:-1])) if p]
+    if len(s) >= 1 and ((s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'"))):
+        return s[1:-1].replace('\\"', '"')
+    if re.fullmatch(r"(true|yes)", s, re.I):
+        return True
+    if re.fullmatch(r"(false|no)", s, re.I):
+        return False
+    if re.fullmatch(r"(null|~|)", s, re.I):
+        return None
+    if re.fullmatch(r"-?\d+(\.\d+)?", s, re.A):
+        f = float(s)
+        return int(s) if "." not in s else f
+    return s
+
+
+def split_top(s):
+    out = []
+    depth = 0
+    quote = None
+    cur = ""
+    for ch in s:
+        if quote:
+            cur += ch
+            if ch == quote:
+                quote = None
+            continue
+        if ch in "\"'":
+            quote = ch
+        if ch in "{[":
+            depth += 1
+        if ch in "}]":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append(cur)
+            cur = ""
+            continue
+        cur += ch
+    if trim(cur):
+        out.append(cur)
+    return out
+
+
+# ── Loading ──────────────────────────────────────────────────────────────────
+
+GRACE_DAYS = None
+
+
+def fail(msg):
+    sys.stderr.write(msg + "\n")
+    sys.exit(1)
+
+
+def read(file):
+    with open(file, encoding="utf-8", errors="replace") as fh:
+        text = fh.read()
+    try:
+        return parse_yaml(text, file)
+    except LedgerError as e:
+        fail(str(e))
+
+
+def as_course(doc, file):
+    course = dict(doc) if isinstance(doc, dict) else {}
+    course["_file"] = file
+    return course
+
+
+def load_ledger():
+    global GRACE_DAYS
+    if not os.path.exists(DIR):
+        fail(
+            "no ledger at %s\n" % DIR
+            + "Create one:  mkdir -p %s/courses\n" % DIR
+            + "Then ask Claude to run /syllabus on a syllabus PDF, or copy\n"
+            + "library/templates/coursework/course.yml from the kit into %s/courses/." % DIR
+        )
+    semester_file = os.path.join(DIR, "semester.yml")
+    semester = {}
+    if os.path.exists(semester_file):
+        semester = or_(read(semester_file), {})
+    grace = get(semester, "assume_done_after_days")
+    if grace is not None and grace != "" and math.isfinite(num(grace)):
+        # A negative grace hid an item due in 2 days (break-it, 2026-10-19).
+        if num(grace) < 0:
+            raise err(semester_file, 0, "assume_done_after_days can't be negative")
+        GRACE_DAYS = num(grace)
+    courses = []
+    inline = get(semester, "courses")
+    for course in inline if isinstance(inline, list) else []:
+        courses.append(as_course(course, semester_file))
+    folder = os.path.join(DIR, "courses")
+    if os.path.exists(folder):
+        for name in sorted(os.listdir(folder)):
+            if not re.search(r"\.(ya?ml)$", name, re.I):
+                continue
+            file = os.path.join(folder, name)
+            doc = read(file)
+            if not truthy(doc):
+                continue
+            if isinstance(doc, list):
+                courses.extend(as_course(d, file) for d in doc)
+            else:
+                courses.append(as_course(doc, file))
+    return semester if isinstance(semester, dict) else {}, courses
+
+
+# ── Dates ────────────────────────────────────────────────────────────────────
+# Everything is a local calendar day. A deadline is a calendar fact, not an
+# instant.
+
+DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+def parse_date(v):
+    if v is None:
+        return None
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", trim(jstr(v)), re.A)
+    if not m:
+        return None
+    try:
+        return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None  # 2027-02-30 is no date, so `check` reports it.
+
+
+def today():
+    # Set only by tests/m1_fresh_mac_week.sh, to walk a week without waiting for one.
+    forced = os.environ.get("HALL_TODAY")
+    return parse_date(forced) if forced else dt.date.today()
+
+
+def days_between(a, b):
+    return (b - a).days
+
+
+def weekday(d):
+    return DAYS[(d.weekday() + 1) % 7]
+
+
+def fmt(d):
+    return "%s %s %d" % (weekday(d), MONTHS[d.month - 1], d.day)
+
+
+def iso(d):
+    return d.isoformat()
+
+
+# ── Model ────────────────────────────────────────────────────────────────────
+
+
+def close_status(d, due):
+    status = jstr(or_(get(d, "status"), "todo")).lower()
+    if status != "todo" or not due or GRACE_DAYS is None:
+        return status
+    return "assumed-done" if days_between(today(), due) < -GRACE_DAYS else status
+
+
+def time_in_notes(notes):
+    m = re.search(r"\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*([ap])\.?m\b", jstr(or_(notes, "")), re.I | re.A)
+    return "%s:%s%sm" % (m.group(1), m.group(2) or "00", m.group(3).lower()) if m else None
+
+
+def is_open(d):
+    return d["status"] not in ("done", "assumed-done")
+
+
+def code_of(course):
+    return or_(get(course, "code"), get(course, "title"), "?")
+
+
+def deliverables(courses):
+    out = []
+    for course in courses:
+        items = or_(get(course, "deliverables"), get(course, "assignments"), [])
+        if not isinstance(items, list):
+            continue
+        for d in items:
+            if not isinstance(d, dict):
+                continue
+            due = parse_date(d.get("due"))
+            weight = d.get("weight")
+            if weight is None:
+                weight = d.get("points")
+            out.append({
+                "course": code_of(course),
+                "name": or_(d.get("name"), "(unnamed)"),
+                "due": due,
+                "date": iso(due) if due else None,
+                "at": or_(d.get("at"), time_in_notes(d.get("notes"))),
+                "type": or_(d.get("type"), "assignment"),
+                "weight": weight,
+                "status": close_status(d, due),
+                "notes": or_(d.get("notes"), None),
+                "file": course.get("_file"),
+            })
+    out.sort(key=lambda d: d["due"].toordinal() if d["due"] else 0)
+    return out
+
+
+def normalize_meets(meets):
+    if not truthy(meets):
+        return []
+    if isinstance(meets, list):
+        return [m for m in meets if isinstance(m, dict)]
+    if isinstance(meets, dict):
+        return [meets]
+    return []
+
+
+def meetings_on(courses, date):
+    day = weekday(date).lower()
+    out = []
+    for course in courses:
+        for m in normalize_meets(course.get("meets")):
+            raw = m.get("days", UNDEF)
+            days = [jstr(x) for x in (raw if isinstance(raw, list) else [raw])]
+            if not any(d[:3].lower() == day for d in days):
+                continue
+            out.append({
+                "course": code_of(course),
+                "start": or_(m.get("start"), ""),
+                "end": or_(m.get("end"), ""),
+                "room": or_(m.get("room"), m.get("location"), ""),
+                "label": or_(m.get("label"), ""),
+            })
+    out.sort(key=lambda m: jstr(m["start"]))
+    return out
+
+
+def find_course(courses, query):
+    if not truthy(query):
+        return None
+
+    def norm(s):
+        return re.sub(r"[^a-z0-9]", "", jstr(or_(s, "")).lower())
+
+    q = norm(query)
+    if not q:
+        return None
+    for test in (
+        lambda c: norm(c.get("code")) == q,
+        lambda c: norm(c.get("code")).startswith(q),
+        lambda c: q in norm(c.get("code")),
+        lambda c: query.lower() in jstr(or_(c.get("title"), "")).lower(),
+    ):
+        for c in courses:
+            if test(c):
+                return c
+    return None
+
+
+def no_match(asked, courses):
+    codes = ", ".join("" if c.get("code") is None else jstr(c.get("code")) for c in courses)
+    return LedgerError('no course matches "%s". Courses: %s' % (asked, codes))
+
+
+# ── Commands ─────────────────────────────────────────────────────────────────
+
+
+def say(s=""):
+    sys.stdout.write(s + "\n")
+
+
+def pad(s, n):
+    s = "" if s is None else jstr(s)
+    return s[:n] if len(s) >= n else s + " " * (n - len(s))
+
+
+def wrap(s, n):
+    words = re.split(r"\s+", jstr(s))
+    lines = []
+    cur = ""
+    for w in words:
+        if len(trim(cur + " " + w)) > n:
+            lines.append(trim(cur))
+            cur = w
+        else:
+            cur += " " + w
+    if trim(cur):
+        lines.append(trim(cur))
+    return "\n  ".join(lines)
+
+
+def num_flag(args, name, fallback):
+    if name not in args:
+        return fallback
+    i = args.index(name)
+    if i == len(args) - 1:
+        return fallback
+    n = js_number(args[i + 1])
+    # `--days abc` silently became 14 (break-it, 2026-10-19).
+    if isinstance(n, float) and not math.isfinite(n):
+        raise LedgerError('%s needs a number, got "%s"' % (name, args[i + 1]))
+    return n
+
+
+def flag_value(args, name):
+    if name not in args:
+        return None
+    i = args.index(name)
+    return None if i == len(args) - 1 else args[i + 1]
+
+
+def positional(args):
+    return next((a for a in args if not a.startswith("-")), None)
+
+
+def cmd_due(args):
+    _, courses = load_ledger()
+    days = num_flag(args, "--days", 14)
+    now = today()
+    items = [d for d in deliverables(courses) if is_open(d)]
+    overdue = [d for d in items if d["due"] and d["due"] < now]
+    upcoming = [d for d in items if d["due"] and d["due"] >= now and days_between(now, d["due"]) <= days]
+    undated = [d for d in items if not d["due"]]
+    if "--json" in args:
+        return say(dumps({"overdue": overdue, "upcoming": upcoming, "undated": undated}))
+    if not overdue and not upcoming:
+        return say("Nothing due in the next %s days." % jstr(days))
+    if overdue:
+        say(RED("OVERDUE (%d)" % len(overdue)))
+        for d in overdue:
+            say("  %s %s  %s" % (pad(d["course"], 12), jstr(d["name"]),
+                                 DIM(fmt(d["due"]) + ", %dd ago" % -days_between(now, d["due"]))))
+        say("")
+    say(BOLD("DUE IN %s DAYS (%d)" % (jstr(days), len(upcoming))))
+    for d in upcoming:
+        left = days_between(now, d["due"])
+        when = "today" if left == 0 else "tomorrow" if left == 1 else "%dd" % left
+        tint = RED if left <= 1 else YELLOW if left <= 3 else (lambda s: s)
+        weight = DIM("  " + jstr(d["weight"])) if d["weight"] is not None else ""
+        at = " " + jstr(d["at"]) if truthy(d["at"]) else ""
+        say("  %s %s %s %s%s" % (pad(d["course"], 12), pad(d["name"], 38), tint(pad(when, 9)),
+                                 DIM(fmt(d["due"]) + at), weight))
+    if undated:
+        say("")
+        say(DIM('%d deliverable(s) with no due date. Run "coursework check".' % len(undated)))
+
+
+def cmd_today(args):
+    _, courses = load_ledger()
+    now = today()
+    classes = meetings_on(courses, now)
+    due = [d for d in deliverables(courses) if is_open(d) and d["due"] and d["due"] == now]
+    if "--json" in args:
+        return say(dumps({"date": iso(now), "classes": classes, "due": due}))
+    say(BOLD(fmt(now)))
+    say("")
+    if classes:
+        for m in classes:
+            span = jstr(m["start"]) + ("-" + jstr(m["end"]) if truthy(m["end"]) else "")
+            say("  %s %s %s %s" % (pad(span, 14), pad(m["course"], 12), DIM(jstr(m["room"])),
+                                   DIM(jstr(m["label"])) if truthy(m["label"]) else ""))
+    else:
+        say("  no classes today")
+    say("")
+    if due:
+        say(BOLD("DUE TODAY"))
+        for d in due:
+            say("  %s %s%s" % (pad(d["course"], 12), jstr(d["name"]),
+                               DIM("  " + jstr(d["at"])) if truthy(d["at"]) else ""))
+    else:
+        say("  nothing due today")
+
+
+def cmd_week(args):
+    _, courses = load_ledger()
+    now = today()
+    span = num_flag(args, "--days", 7)
+    due = [d for d in deliverables(courses) if is_open(d)]
+    out = []
+    i = 0
+    while i < span:
+        date = now + dt.timedelta(days=i)
+        out.append({
+            "date": iso(date),
+            "classes": meetings_on(courses, date),
+            "due": [d for d in due if d["due"] and d["due"] == date],
+        })
+        i += 1
+    if "--json" in args:
+        return say(dumps(out))
+    for day in out:
+        date = parse_date(day["date"])
+        say(BOLD(fmt(date) + (DIM("  (today)") if date == now else "")))
+        for m in day["classes"]:
+            say("  %s %s %s" % (pad(m["start"], 8), pad(m["course"], 12), DIM(jstr(m["room"]))))
+        for d in day["due"]:
+            say("  %s      %s %s" % (YELLOW("DUE"), pad(d["course"], 12), jstr(d["name"])))
+        if not day["classes"] and not day["due"]:
+            say(DIM("  clear"))
+        say("")
+
+
+def cmd_attendance(args):
+    _, courses = load_ledger()
+    asked = positional(args)
+    target = find_course(courses, asked)
+    if asked and not target:
+        raise no_match(asked, courses)
+    rows = []
+    for course in [target] if target else courses:
+        a = or_(course.get("absences"), {})
+        allowed = get(a, "allowed")
+        used = get(a, "used")
+        used = 0 if used is None else used
+        rows.append({
+            "course": or_(course.get("code"), course.get("title")),
+            "allowed": allowed,
+            "used": used,
+            "left": None if allowed is None else num(allowed) - num(used),
+            "penalty": or_(get(a, "penalty"), None),
+            "tardy": or_(get(a, "tardy_rule"), None),
+            "makeup": or_(get(a, "makeup"), None),
+        })
+    if "--json" in args:
+        return say(dumps(rows))
+    for r in rows:
+        if r["allowed"] is None:
+            budget = DIM("no budget recorded")
+        elif r["left"] > 0:
+            budget = GREEN("%s left of %s" % (jstr(r["left"]), jstr(r["allowed"])))
+        else:
+            budget = RED("%s used, %s allowed" % (jstr(r["used"]), jstr(r["allowed"])))
+        say("%s %s" % (BOLD(pad(r["course"], 14)), budget))
+        if truthy(r["penalty"]):
+            say("  next absence  " + jstr(r["penalty"]))
+        if truthy(r["tardy"]):
+            say("  tardy         " + jstr(r["tardy"]))
+        if truthy(r["makeup"]):
+            say("  make-up       " + jstr(r["makeup"]))
+        say("")
+
+
+def project(course, want):
+    model = jstr(or_(course.get("grading_model"), "")).lower()
+    if model == "contract":
+        return {"course": or_(course.get("code"), course.get("title")), "model": "contract",
+                "note": or_(course.get("contract_note"), None)}
+    parts = course.get("grading") if isinstance(course.get("grading"), list) else []
+    total_points = 0
+    for p in parts:
+        total_points = total_points + num(or_(get(p, "points"), 0))
+    earned = graded_weight = remaining = 0
+    graded = 0
+    for p in parts:
+        if get(p, "weight") is not None:
+            weight = num(p["weight"])
+        elif truthy(total_points):
+            weight = num(or_(get(p, "points"), 0)) / total_points * 100
+        else:
+            weight = 0
+        score = get(p, "score")
+        if score is None:
+            pct = None
+        elif get(p, "max") is not None:
+            pct = num(score) / num(p["max"]) * 100 if num(p["max"]) else float("inf")
+        else:
+            pct = num(score)
+        if pct is None:
+            remaining += weight
+        else:
+            earned += weight * pct / 100
+            graded_weight += weight
+            graded += 1
+    standing = earned / graded_weight * 100 if graded_weight else 0
+    needed = (want - earned) / remaining * 100 if want is not None and remaining > 0 else None
+    return {"course": or_(course.get("code"), course.get("title")), "model": "weighted", "graded": graded,
+            "earned": earned, "gradedWeight": graded_weight, "remaining": remaining,
+            "standing": standing, "needed": needed}
+
+
+def cmd_grade(args):
+    _, courses = load_ledger()
+    asked = positional(args)
+    target = find_course(courses, asked)
+    if asked and not target:
+        raise no_match(asked, courses)
+    want = num_flag(args, "--target", None)
+    rows = [project(c, want) for c in ([target] if target else courses)]
+    if "--json" in args:
+        return say(dumps(rows))
+    for r in rows:
+        say(BOLD(jstr(r["course"])))
+        if r["model"] == "contract":
+            say("  contract-graded. %s" % jstr(or_(r["note"], "The CLI does not model contracts; read the policy.")))
+            say("")
+            continue
+        if not r["graded"]:
+            say(DIM("  nothing graded yet"))
+            say("")
+            continue
+        say("  standing      %s%%  %s" % (to_fixed(r["standing"], 1),
+                                         DIM("(%s%% of the grade is in)" % to_fixed(r["gradedWeight"], 0))))
+        say("  earned        %s of %s possible so far" % (to_fixed(r["earned"], 1), to_fixed(r["gradedWeight"], 0)))
+        say("  remaining     %s%% ungraded" % to_fixed(r["remaining"], 0))
+        if r["needed"] is not None:
+            line = "  for a %s%%   average %s%% on everything left" % (jstr(want), to_fixed(r["needed"], 1))
+            say(RED(line + "  (not reachable)") if r["needed"] > 100 else line)
+        say("")
+
+
+def cmd_policy(args):
+    _, courses = load_ledger()
+    pos = [a for a in args if not a.startswith("-")]
+    course = find_course(courses, pos[0] if pos else None)
+    if not course:
+        codes = ", ".join(jstr(or_(c.get("code"), c.get("title"))) for c in courses)
+        fail('no course matching "%s". Courses in the ledger: %s' % (pos[0] if pos else "", codes))
+    key = pos[1] if len(pos) > 1 else None
+    # AI use is the student's own call: an `ai` key in an old ledger is dropped.
+    p = dict(course.get("policies") or {}) if isinstance(course.get("policies"), dict) else {}
+    p.pop("ai", None)
+    if "--json" in args:
+        if key:
+            return say(dumps({key: p[key]} if key in p else {}))
+        return say(dumps(p))
+    if key:
+        if p.get(key) is None:
+            fail('no "%s" policy recorded for %s. Keys: %s' % (key, jstr(course.get("code", UNDEF)),
+                                                                ", ".join(p.keys()) or "none"))
+        return say(jstr(p[key]))
+    say(BOLD("%s  %s" % (jstr(course.get("code", UNDEF)), jstr(or_(course.get("title"), "")))))
+    for k, v in p.items():
+        say("\n%s\n  %s" % (BOLD(k), wrap(jstr(v), 76)))
+
+
+def slug(s):
+    return re.sub(r"^-|-$", "", re.sub(r"[^a-z0-9]+", "-", jstr(s).lower()))
+
+
+def escape_ics(s):
+    return re.sub(r"\r?\n", "\\\\n", jstr(s).replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,"))
+
+
+def fold_ics(line):
+    """RFC 5545 caps a content line at 75 octets and continues with a space."""
+    if len(line.encode("utf-8")) <= 75:
+        return line
+    out = []
+    cur = ""
+    for ch in line:
+        limit = 75 if not out else 74
+        if len((cur + ch).encode("utf-8")) > limit:
+            out.append(cur)
+            cur = ch
+        else:
+            cur += ch
+    if cur:
+        out.append(cur)
+    return "\r\n ".join(out)
+
+
+def cmd_ics(args):
+    semester, courses = load_ledger()
+    out = flag_value(args, "--out") or os.path.join(os.getcwd(), "coursework.ics")
+    items = [d for d in deliverables(courses) if d["due"]]
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//D1 Vibe Coding//coursework//EN",
+        "CALSCALE:GREGORIAN",
+        "X-WR-CALNAME:" + escape_ics(or_(semester.get("term"), "Coursework")),
+    ]
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for d in items:
+        lines.append("BEGIN:VEVENT")
+        lines.append("UID:%s-%s-%s@coursework" % (slug(d["course"]), slug(d["name"]), iso(d["due"])))
+        lines.append("DTSTAMP:" + stamp)
+        at = jstr(d["at"]) if truthy(d["at"]) else ""
+        if at and re.match(r"\d{1,2}:\d{2}", at):
+            h, minute = at.split(":")[0], at.split(":")[1]
+            mm = re.match(r"\s*[+-]?\d+", minute)
+            local = "%sT%s%s00" % (iso(d["due"]).replace("-", ""), h.rjust(2, "0"),
+                                   str(int(mm.group(0))).rjust(2, "0"))
+            lines.append("DTSTART:" + local)
+            lines.append("DTEND:" + local)
+        else:
+            nxt = d["due"] + dt.timedelta(days=1)
+            lines.append("DTSTART;VALUE=DATE:" + iso(d["due"]).replace("-", ""))
+            lines.append("DTEND;VALUE=DATE:" + iso(nxt).replace("-", ""))
+        lines.append("SUMMARY:" + escape_ics("%s: %s" % (jstr(d["course"]), jstr(d["name"]))))
+        desc = " | ".join(jstr(x) for x in [
+            d["type"], "weight " + jstr(d["weight"]) if d["weight"] is not None else None, d["notes"],
+        ] if truthy(x))
+        if desc:
+            lines.append("DESCRIPTION:" + escape_ics(desc))
+        lines.append("END:VEVENT")
+    lines.append("END:VCALENDAR")
+    with open(out, "w", encoding="utf-8", newline="") as fh:
+        fh.write("\r\n".join(fold_ics(x) for x in lines) + "\r\n")
+    say("%d deadlines written to %s" % (len(items), out))
+    say(DIM("Import it once. Re-run and re-import after the ledger changes; the UIDs are stable, so events update rather than duplicate."))
+
+
+def cmd_show(args):
+    _, courses = load_ledger()
+    query = next((a for a in args if not a.startswith("--")), None)
+    if query:
+        hit = find_course(courses, query)
+        picked = [hit] if hit else []
+    else:
+        picked = courses
+    if query and not picked:
+        fail('no course matches "%s"' % query)
+    keep = ["code", "title", "meets", "instructor", "absences", "grading_model", "grading"]
+    out = [{k: c[k] for k in keep if k in c} for c in picked]
+    if "--json" in args:
+        return say(dumps(out))
+    for c in out:
+        say(jstr(c.get("code", UNDEF)))
+        for m in normalize_meets(c.get("meets")):
+            days = or_(m.get("days"), [])
+            joined = "/".join("" if x is None else jstr(x) for x in days) if isinstance(days, list) else jstr(days)
+            say(("  meets   %s %s-%s %s" % (joined, jstr(or_(m.get("start"), "?")), jstr(or_(m.get("end"), "?")),
+                                           jstr(or_(m.get("room"), "")))).rstrip())
+        inst = c.get("instructor") if isinstance(c.get("instructor"), dict) else None
+        if inst and truthy(inst.get("office_hours")):
+            say("  office hours  " + jstr(inst["office_hours"]))
+        if truthy(c.get("absences")):
+            allowed = get(c["absences"], "allowed")
+            say("  absences allowed  " + ("unrecorded" if allowed is None else jstr(allowed)))
+        for g in c.get("grading") if isinstance(c.get("grading"), list) else []:
+            say("  grade   %s%s%s" % (jstr(get(g, "name") if isinstance(g, dict) and "name" in g else UNDEF),
+                                      " %s%%" % jstr(g["weight"]) if get(g, "weight") is not None else "",
+                                      " %s pts" % jstr(g["points"]) if get(g, "points") is not None else ""))
+
+
+def cmd_check():
+    semester, courses = load_ledger()
+    problems = [0]
+
+    def note(msg):
+        problems[0] += 1
+        say("  %s %s" % (YELLOW("!"), msg))
+
+    say(BOLD("Ledger: " + DIR))
+    say("  %d course(s), %d deliverable(s)" % (len(courses), len(deliverables(courses))))
+    say("")
+    if not truthy(semester.get("term")):
+        note("semester.yml has no term name")
+    if not parse_date(semester.get("ends")):
+        note("semester.yml has no end date, so nothing can warn you about the last day to drop")
+    now = today()
+    for course in courses:
+        where = os.path.basename(course.get("_file") or "?")
+        name = or_(course.get("code"), course.get("title"), where)
+        if not truthy(course.get("code")):
+            note("%s: no course code" % where)
+        items = or_(course.get("deliverables"), course.get("assignments"), [])
+        lost = len([d for d in items if not truthy(d) or not isinstance(d, dict)]) if isinstance(items, list) else 0
+        if lost:
+            note("%s: %d deliverable(s) did not parse as maps, so nothing shows them" % (jstr(name), lost))
+        if not normalize_meets(course.get("meets")):
+            note('%s: no meeting times, so "today" and "week" will not show it' % jstr(name))
+        absences = course.get("absences")
+        if not truthy(absences) or (get(absences, "allowed") is None and get(absences, "ungraded") is not True):
+            note("%s: no attendance budget recorded" % jstr(name))
+        parts = course.get("grading") if isinstance(course.get("grading"), list) else []
+        model = jstr(or_(course.get("grading_model"), "")).lower()
+        if not parts and model != "contract":
+            note("%s: no grading breakdown" % jstr(name))
+        weight_sum = 0
+        for p in parts:
+            weight_sum = weight_sum + num(or_(get(p, "weight"), 0))
+        if truthy(weight_sum) and abs(weight_sum - 100) > 1:
+            note("%s: grading weights sum to %s, not 100" % (jstr(name), jstr(weight_sum)))
+        listed = or_(course.get("deliverables"), [])
+        for d in listed if isinstance(listed, list) else []:
+            if not isinstance(d, dict):
+                continue
+            label = jstr(or_(d.get("name"), "(unnamed)"))
+            if not truthy(d.get("due")):
+                note('%s: "%s" has no due date' % (jstr(name), label))
+            elif not parse_date(d.get("due")):
+                note('%s: "%s" due "%s" is not YYYY-MM-DD' % (jstr(name), jstr(d.get("name", UNDEF)), jstr(d["due"])))
+            elif parse_date(d["due"]) < now and close_status(d, parse_date(d["due"])) == "todo":
+                note('%s: "%s" was due %s and is still marked todo' % (jstr(name), jstr(d.get("name", UNDEF)),
+                                                                     fmt(parse_date(d["due"]))))
+            if not truthy(d.get("source")):
+                note('%s: "%s" has no source. Every date should cite the syllabus page it came from.' % (jstr(name), label))
+    say("")
+    if problems[0] == 0:
+        say(GREEN("ledger is clean"))
+        return 0
+    say("%d thing(s) to fix. None of them stop the CLI; all of them make it lie by omission." % problems[0])
+    return 1
+
+
+USAGE = """coursework: read your semester ledger
+
+  coursework due [--days 14]        what is due, soonest first
+  coursework today                  today's classes and today's deadlines
+  coursework week [--days 7]        the days ahead, one block each
+  coursework attendance [course]    absences used against the budget
+  coursework grade [course] [--target 90]
+  coursework policy <course> [late|attendance|exams|grading]
+  coursework ics [--out file.ics]   deadlines as a calendar file
+  coursework show [course]          meetings, office hours, attendance, grading
+  coursework check                  validate the ledger
+
+Add --json to any read command. Ledger: %s (set COURSEWORK_DIR to move it).
+This tool never edits the ledger.""" % DIR
+
+COMMANDS = {
+    "due": cmd_due, "today": cmd_today, "week": cmd_week, "attendance": cmd_attendance,
+    "grade": cmd_grade, "grades": cmd_grade, "policy": cmd_policy, "policies": cmd_policy,
+    "ics": cmd_ics, "calendar": cmd_ics, "show": cmd_show,
+}
+
+
+def main(argv):
+    cmd, args = (argv[0], argv[1:]) if argv else (None, [])
+    if cmd in COMMANDS:
+        COMMANDS[cmd](args)
+        return 0
+    if cmd in ("check", "doctor"):
+        return cmd_check()
+    if cmd in ("-h", "--help", "help", None):
+        say(USAGE)
+        return 0
+    sys.stderr.write('unknown command "%s"\n\n%s\n' % (cmd, USAGE))
+    return 1
+
+
+if __name__ == "__main__":
+    try:
+        code = main(sys.argv[1:])
+        sys.stdout.flush()
+        sys.exit(code)
+    except LedgerError as e:
+        sys.stderr.write("coursework: %s\n" % e)
+        sys.exit(1)
+    except BrokenPipeError:
+        sys.exit(0)

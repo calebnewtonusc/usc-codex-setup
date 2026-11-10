@@ -1,0 +1,27 @@
+# Glossary
+
+- Terminal: the app where you type commands instead of clicking.
+- Command: one line you type in Terminal and run with Enter.
+- Repo (repository): a project folder that remembers every version of itself.
+- GitHub: the website that stores the team's repos online.
+- git: the tool that tracks versions on your laptop.
+- gh: GitHub's Terminal tool. Setup uses it to sign you in.
+- Clone: download a repo to your laptop.
+- Pull: bring teammates' new changes down to your copy.
+- Commit: save a snapshot of your changes with a short note.
+- Push: send your commits up to GitHub.
+- Branch: a separate line of work. `main` is the one the live site uses.
+- Pull request (PR): asking for a branch to be merged into `main`.
+- Merge conflict: two people changed the same lines and git needs someone to pick.
+- Railway: the service that hosts the live site and redeploys it on every push to `main`.
+- Deploy: putting a new version on the live site.
+- localhost:3000: the copy of the site running only on your laptop.
+- Node: the program that runs the site on your laptop.
+- Next.js: the framework the landing page is built with. `npm run dev` starts it.
+- npm: Node's package installer.
+- Homebrew (brew): an installer for developer tools on Mac.
+- VS Code: the free code editor the team uses.
+- Claude Code: Claude that can read and change files and run commands in a project.
+- CLAUDE.md: a file Claude reads at the start of every session, like a briefing.
+- Skill: a routine Claude follows for a specific job, like shipping a change.
+- Slash command: a shortcut like `/ship` you type in the Claude chat.

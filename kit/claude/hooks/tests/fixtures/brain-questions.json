@@ -1,0 +1,56 @@
+{
+  "answerable": [
+    [
+      "why is the audio out of sync after I export from premiere",
+      "audio-drift"
+    ],
+    ["premiere says the downloaded video is unsupported", "av1"],
+    ["the contact form works locally but fails after deploy", "deploy-env"],
+    ["my portfolio film page is slow to load on my phone", "poster-size"],
+    ["the log footage looks orange when I apply the LUT in resolve", "lut-log"],
+    ["github refused my push because of a big render file", "git-add"],
+    ["should I burn captions into the screener", "subtitles"],
+    ["my final export looks soft and low resolution", "proxy"],
+    ["when is the sound design paper due", "syllabus-date"],
+    ["what aspect ratio does the festival want for the short", "aspect"],
+    ["can I format this camera card now", "backup"],
+    ["the profile page crashes reading a database row", "null-row"],
+    ["how do you want to talk, plain english short answers?", "ME.md"],
+    ["what is the next milestone for the thesis short", "NOW.md"],
+    ["does the festival copy need subtitles or an srt file", "subtitles"],
+    [
+      "the sound slipped out of sync on my timeline, what did I learn last time",
+      "audio-drift"
+    ],
+    ["color looks crushed after grading my log clips", "lut-log"],
+    [
+      "the site is live but the form errors out, api key problem again?",
+      "deploy-env"
+    ],
+    [
+      "my cut went out blurry even though the source is sharp, was it the proxy",
+      "proxy"
+    ],
+    ["the titles got cropped when the fest projected it", "aspect"]
+  ],
+  "no_answer": [
+    "write me a logline for a heist comedy set in a bakery",
+    "how much does a red komodo cost to rent for a weekend",
+    "can you help me with my calculus homework on integrals",
+    "what time does the campus film library close on sunday",
+    "rewrite this email to my landlord about the broken heater",
+    "explain what a closure is in javascript",
+    "who directed the third man and when did it come out",
+    "build a landing page for my friend's coffee cart",
+    "what should I eat before a long shoot day",
+    "what film should I watch on my phone tonight",
+    "design a poster for my final project in art history",
+    "add a dark mode to the portfolio page and a nicer footer",
+    "which camera should I rent for a short film about my dad",
+    "what is the best font for a film festival program",
+    "how do I render a blender scene on my laptop for the final",
+    "summarize this paper on the french new wave for my class on thursday",
+    "make the page title bigger and center the film stills on the site",
+    "is a short lens or a long lens better for a dialogue scene"
+  ]
+}

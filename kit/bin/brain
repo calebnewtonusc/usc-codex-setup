@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Search your notes in ~/brain, and save what a mistake taught you so it comes back.
+
+  brain ask "<question>" [--k N]              the notes that answer it
+  brain lesson "<what happened>" --rule "<what to do>"
+                                              save one to ~/brain/lessons/
+  brain list [--all]                          your lessons, newest first
+  brain asks [--n N]                          your recent requests (see ask-capture.sh)
+
+Nothing leaves this Mac. There's no model, no index file and no log of what you
+ask, so it reads the notes fresh each time. Standard library only, Python 3.9.
+
+How a note scores: each word of the question counts for more the rarer it is in
+your notes, and the score is the share of that weight a section covers. A section
+needs at least two different words of the question, because a short question that
+names a topic would otherwise match every note about that topic.
+"""
+import argparse
+import datetime
+import json
+import math
+import os
+import re
+import sys
+import time
+
+# Measured on claude/hooks/tests/fixtures/ (20 questions with an answer in the notes, 18
+# without, 10 of those sharing topic words like film, page or final), 2026-11-06. Highest
+# wrong match: 0.391, "what film should I watch on my phone tonight". Lowest real one kept:
+# 0.442. At 0.42 it found 17 of 20 with 0 of 18 wrong. At 0.30 it found the same 17 with 2
+# wrong; at 0.60 it found 15. The 3 misses are paraphrases sharing almost no words, which
+# word matching can't reach. I wrote these 14 notes and questions myself, so this says the
+# bar is sane, not that it's tuned on the user's real notes. A wrong note on every prompt
+# gets a hook turned off, so the bar sits on the silent side.
+MIN_SCORE = 0.42
+# A section has to share two different words. A short message naming one topic would
+# otherwise pull in every note about that topic.
+MIN_TERMS = 2
+# A pasted page would otherwise spread its weight until nothing can match. The start of
+# a message is usually where it says what's wanted. Guessed, never measured.
+MAX_QUERY_TERMS = 30
+# Guessed, never measured. 2,000 notes is years of writing, and past 256 KB a file is
+# a paste, not a note.
+MAX_FILES = 2000
+MAX_BYTES = 256 * 1024
+# The hook that calls this has to answer well under 2 seconds, so a search stops walking
+# here and scores what it has. At 1.0 the whole hook took 1.0 to 1.4s over 2,000 notes of
+# 3 KB with the Mac at load 20 to 27, 2026-11-06. At 0.6 it took 0.8 to 1.1s at the same
+# load. A brain that size is years away, and a small one finishes its walk long before this.
+WALK_SECONDS = 0.6
+# When a new lesson shares this much with an old one, the old one probably covers it.
+# Guessed, never measured.
+COVERED_AT = 0.6
+
+STOP = set("""
+a about above after again all also am an and any are aren as at be because been before
+being below between both but by can cannot could couldn did didn do does doesn doing don
+down during each few for from further had hadn has hasn have haven having he her here hers
+him his how i if in into is isn it its itself just let ll me more most my myself no nor not
+now of off on once only or other our out over own re s same she should shouldn so some such
+t than that the their them then there these they this those through to too under until up
+ve very was wasn we were weren what when where which while who whom why will with won would
+wouldn you your yours
+ok okay please thanks thank hey hi yeah yes get got make made makes need needs want wants
+wanted like use used using help fix fixed try tried still really maybe thing things stuff
+one two lot way know think tell show give go going gonna wanna kind sort bit good bad new
+""".split())
+
+
+def brain_dir():
+    return os.path.expanduser(os.environ.get("BRAIN_DIR") or "~/brain")
+
+
+def stem(word):
+    """A light trim so export, exports, exported and exporting are one word."""
+    w = word
+    if len(w) > 5 and w.endswith("ing"):
+        w = w[:-3]
+    elif len(w) > 4 and w.endswith("ied"):
+        w = w[:-3] + "y"
+    elif len(w) > 4 and w.endswith("ed"):
+        w = w[:-2]
+    elif len(w) > 4 and w.endswith("ies"):
+        w = w[:-3] + "y"
+    elif len(w) > 4 and w.endswith(("ches", "shes", "sses", "xes", "zes")):
+        w = w[:-2]
+    elif len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is")):
+        w = w[:-1]
+    if len(w) > 3 and w[-1] == w[-2] and w[-1] not in "aeiouls":
+        w = w[:-1]
+    if len(w) > 3 and w.endswith("e"):
+        w = w[:-1]
+    return w
+
+
+def words(text):
+    """(stem, original word) for every word that isn't filler."""
+    out = []
+    for raw in re.findall(r"[a-z0-9]+(?:'[a-z]+)?", text.lower()):
+        w = raw.split("'")[0]
+        if len(w) < 2 or w in STOP:
+            continue
+        out.append((stem(w), w))
+    return out
+
+
+def sections_of(text):
+    """Split a note at its headings. Each is (heading, body lines). A heading with nothing
+    under it is an unfilled template, so it's dropped."""
+    out, heading, body = [], "", []
+    for line in text.splitlines():
+        if re.match(r"^#{1,4}\s+\S", line):
+            if any(b.strip() for b in body):
+                out.append((heading, body))
+            heading, body = line.lstrip("# ").strip(), []
+        else:
+            body.append(line)
+    if any(b.strip() for b in body):
+        out.append((heading, body))
+    return out
+
+
+def read_notes(root):
+    """Every section under root: {path, heading, lines, terms}. Stops early rather than late."""
+    found, seen, started = [], 0, time.monotonic()
+    for folder, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for name in sorted(files):
+            if not name.endswith(".md") or name.startswith("."):
+                continue
+            path = os.path.join(folder, name)
+            seen += 1
+            if seen > MAX_FILES or time.monotonic() - started > WALK_SECONDS:
+                return found
+            try:
+                if os.path.islink(path):
+                    continue
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read(MAX_BYTES)
+            except OSError:
+                continue
+            label = os.path.splitext(name)[0]
+            label = re.sub(r"^\d{4}-\d{2}-\d{2}-", "", label).replace("-", " ").replace("_", " ")
+            for heading, lines in sections_of(text):
+                terms = {s for s, _ in words(label + " " + heading + " " + "\n".join(lines))}
+                found.append({"path": path, "heading": heading, "lines": lines, "terms": terms})
+    return found
+
+
+def query_terms(question):
+    """Unique stems in order, capped, each with the word as it was typed."""
+    seen = {}
+    for s, w in words(question):
+        if s not in seen:
+            seen[s] = w
+        if len(seen) >= MAX_QUERY_TERMS:
+            break
+    return seen
+
+
+def snippet(section, stems):
+    """The Rule line of a lesson, else the line that holds the most of the question's words."""
+    best, best_n = "", -1
+    for line in section["lines"]:
+        text = line.strip()
+        if not text:
+            continue
+        if text.lower().startswith("rule:"):
+            return text[:200]
+        n = len({s for s, _ in words(text)} & stems)
+        if n > best_n:
+            best, best_n = text, n
+    return best[:200]
+
+
+def search(question, root=None, k=3, floor=None):
+    root = root or brain_dir()
+    floor = MIN_SCORE if floor is None else floor
+    asked = query_terms(question)
+    if not asked or not os.path.isdir(root):
+        return []
+    notes = read_notes(root)
+    if not notes:
+        return []
+    count = len(notes)
+    # Smoothed so a word in every note still counts a little, and a word in no note
+    # counts most. A question about something the notes never mention scores low.
+    weight = {}
+    for s in asked:
+        df = sum(1 for n in notes if s in n["terms"])
+        weight[s] = math.log(1 + (count + 1) / (df + 0.5))
+    total = sum(weight.values())
+    best_per_file = {}
+    for note in notes:
+        hit = [s for s in asked if s in note["terms"]]
+        if len(hit) < MIN_TERMS:
+            continue
+        score = sum(weight[s] for s in hit) / total
+        if score < floor:
+            continue
+        kept = best_per_file.get(note["path"])
+        if kept is None or score > kept["score"]:
+            best_per_file[note["path"]] = {"path": note["path"], "heading": note["heading"],
+                                           "score": round(score, 3),
+                                           "matched": [asked[s] for s in hit],
+                                           "snippet": snippet(note, set(hit))}
+    ranked = sorted(best_per_file.values(), key=lambda h: (-h["score"], h["path"]))
+    return ranked[:max(k, 0)]
+
+
+def shown(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path.startswith(home + os.sep) else path
+
+
+def cmd_ask(args):
+    question = " ".join(args.question).strip()
+    if not question:
+        print('Ask something: brain ask "why did the export lose audio"', file=sys.stderr)
+        return 2
+    hits = search(question, k=args.k)
+    if args.json:
+        print(json.dumps(hits))
+        return 0 if hits else 1
+    if not hits:
+        print("Nothing in your notes answers that.")
+        return 1
+    for h in hits:
+        print(f"{shown(h['path'])}  score {h['score']:.2f}  matched {', '.join(h['matched'])}")
+        if h["snippet"]:
+            print(f"  {h['snippet']}")
+    return 0
+
+
+def slug_of(text):
+    keep = [w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in STOP][:7]
+    return "-".join(keep)[:60].strip("-") or "lesson"
+
+
+def cmd_lesson(args):
+    what = " ".join(" ".join(args.what).split())
+    rule = " ".join((args.rule or "").split())
+    if not what or not rule:
+        print('A lesson needs both: brain lesson "what happened" --rule "what to do next time"',
+              file=sys.stderr)
+        return 2
+    what, rule = what[:2000], rule[:2000]
+    root = brain_dir()
+    folder = os.path.join(root, "lessons")
+    # Asked before the file exists, so a new lesson can't match itself.
+    twins = search(what + " " + rule, root=folder, k=1, floor=COVERED_AT)
+    today = datetime.date.today().isoformat()
+    body = f"# {rule[:120]}\n\nRule: {rule}\n\nWhat happened: {what}\n\nDate: {today}\n"
+    base = f"{today}-{slug_of(what)}"
+    path = ""
+    try:
+        os.makedirs(folder, exist_ok=True)
+        for n in range(1, 1000):
+            path = os.path.join(folder, f"{base}{'' if n == 1 else '-' + str(n)}.md")
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            except FileExistsError:
+                continue
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            break
+        else:
+            print("Couldn't find a free file name in ~/brain/lessons.", file=sys.stderr)
+            return 1
+    except OSError as err:
+        print(f"Couldn't save that lesson: {err.strerror}", file=sys.stderr)
+        return 1
+    print(f"Saved {shown(path)}")
+    print("It comes back when a later message shares its words, through the brain-recall hook.")
+    if twins:
+        print(f"An older lesson says much the same: {shown(twins[0]['path'])}")
+        print("If that one was already there and this happened anyway, another note won't stop it. "
+              "Make it a test or a hook.")
+    return 0
+
+
+def title_of(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.strip():
+                    return line.lstrip("# ").strip()[:90]
+    except OSError:
+        pass
+    return ""
+
+
+def cmd_list(args):
+    root = brain_dir()
+    if args.all:
+        paths = []
+        for folder, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            paths += [os.path.join(folder, f) for f in sorted(files) if f.endswith(".md")]
+        if not paths:
+            print("No notes yet.")
+        for p in paths:
+            print(shown(p))
+        return 0
+    folder = os.path.join(root, "lessons")
+    try:
+        names = sorted((n for n in os.listdir(folder) if n.endswith(".md")), reverse=True)
+    except OSError:
+        names = []
+    if not names:
+        print("No lessons yet.")
+    for name in names:
+        print(f"{name[:10]}  {title_of(os.path.join(folder, name))}  ({name})")
+    return 0
+
+
+def cmd_asks(args):
+    path = os.path.join(brain_dir(), "asks.jsonl")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        print("Nothing saved yet.")
+        return 0
+    for line in lines[-max(args.n, 1):]:
+        try:
+            row = json.loads(line)
+            print(f"{str(row.get('at', ''))[:16]}  {' '.join(str(row.get('said', '')).split())[:140]}")
+        except (ValueError, AttributeError):
+            continue
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="brain", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd")
+    a = sub.add_parser("ask", help="find the notes that answer a question")
+    a.add_argument("question", nargs="*")
+    a.add_argument("--k", type=int, default=3, help="how many notes at most")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(fn=cmd_ask)
+    a = sub.add_parser("lesson", help="save what a mistake taught you")
+    a.add_argument("what", nargs="*")
+    a.add_argument("--rule", default="", help="what to do next time")
+    a.set_defaults(fn=cmd_lesson)
+    a = sub.add_parser("list", help="your lessons, newest first")
+    a.add_argument("--all", action="store_true", help="every note, not only lessons")
+    a.set_defaults(fn=cmd_list)
+    a = sub.add_parser("asks", help="your recent requests")
+    a.add_argument("--n", type=int, default=20)
+    a.set_defaults(fn=cmd_asks)
+    args = ap.parse_args(argv)
+    if not getattr(args, "fn", None):
+        ap.print_help()
+        return 0
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)

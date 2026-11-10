@@ -1,0 +1,18 @@
+#!/bin/bash
+# grab "<link>" saves a video from YouTube, Instagram, TikTok, Vimeo and more, for study.
+# grab "<link>" --signed-in uses your Chrome sign-in, for links that need one (often Instagram).
+set -uo pipefail
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+[ $# -ge 1 ] || { echo 'Usage: grab "link" [--signed-in]'; exit 2; }
+url="$1"; OUT="$HOME/Movies/Hall/grabs"; mkdir -p "$OUT"; cd "$OUT" || exit 1
+# With ffmpeg it can join the sharpest picture to the sound. Without it, one file only.
+# H.264 first: on 2026-11-06 the default was AV1, which Premiere and older Macs can't open.
+fmt="best[ext=mp4]/best"; command -v ffmpeg >/dev/null 2>&1 && fmt="bv*[vcodec^=avc1]+ba[ext=m4a]/best[ext=mp4]/best"
+args=(--ignore-config --no-playlist --no-warnings --restrict-filenames --merge-output-format mp4 -f "$fmt" -o "$OUT/%(title).70s-%(id)s.%(ext)s" --print after_move:filepath)
+[ "${2:-}" = "--signed-in" ] && args+=(--cookies-from-browser chrome)
+if ! file=$(yt-dlp "${args[@]}" -- "$url" 2>&1 | tail -1) || [ ! -f "$file" ]; then
+  echo "Couldn't save that one: $file"
+  [ "${2:-}" = "--signed-in" ] || echo 'If it needs a sign-in, try: grab "link" --signed-in'
+  exit 1
+fi
+echo "$file"

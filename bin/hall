@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+"""hall: the things Hall does outside of class, for what you make.
+
+  hall                        what Hall can do
+  hall frames VIDEO           contact sheets, every frame labeled with its time
+  hall shots VIDEO            shot list of an edit, and one frame per shot
+  hall still VIDEO TIME       one full-size frame, for a poster or thumbnail
+  hall cutout PICTURE         lift the subject off the background, as a .png
+  hall transcript VIDEO       what's said, with times, on this Mac, as text and .srt (audio files work too)
+  hall captions YOUTUBE_URL   the captions of a YouTube video, as text
+  hall check FILE             the lines in a draft that read generated, and why
+  hall guide                  how to use Hall from Claude or any other AI
+  hall doctor                 check this Mac can run all of it
+
+Reads your files and writes only to ~/Movies/Hall, or to --out if you give one.
+Nothing you make leaves your Mac. `hall captions` asks YouTube for captions, and
+the first `hall transcript` downloads a 148 MB speech model.
+"""
+import argparse
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+STATE = Path(os.environ.get("HALL_HOME") or Path.home() / ".hall")
+OUT_ROOT = Path(os.environ.get("HALL_FILM_OUT") or Path.home() / "Movies" / "Hall")
+SOURCE = ROOT / "bin" / "lib" / "hall_film.swift"
+BUILT = ROOT / "bin" / "lib" / "hall_film.bin"
+WHISPER_BUILT = ROOT / "bin" / "lib" / "whisper.bin"
+GUIDE = ROOT / "library" / "skills" / "hall" / "SKILL.md"
+VIDEO_HINT = "It reads .mov, .mp4 and .m4v, and what your Mac can decode, like ProRes, H.264 and HEVC."
+
+# A model reading images downsizes anything past about 1568 px on the long side
+# (Anthropic's vision docs, read 2026-11-06), so a wider sheet only loses detail
+# it paid for. At this width and 5 across, a timecode is still readable.
+SHEET_WIDTH = 1568
+SHEET_COLS = 5
+PER_SHEET = 30
+# Sheets a frames run makes unless asked. Two sheets is 60 frames: a whole short
+# film at a glance, and few enough images that a model reads them in one go.
+DEFAULT_FRAMES = 60
+# Past this, a run takes minutes and no one reads it. 20 sheets. Guessed, never measured.
+MOST_FRAMES = 600
+CUT_THRESHOLD = 0.25  # see the measurement note in tests/hall_film.sh
+
+
+def say(line=""):
+    print(line, flush=True)
+
+
+def stop(message, code=1):
+    print(message, file=sys.stderr, flush=True)
+    sys.exit(code)
+
+
+def cached_copy(built, name):
+    """A copy of a built helper in ~/.hall, written fresh by Hall itself, so moving
+    or renaming the Hall folder never breaks it."""
+    data = built.read_bytes()
+    target = STATE / "cache" / f"{name}-{hashlib.sha256(data).hexdigest()[:12]}"
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        scratch = target.with_suffix(".tmp")
+        scratch.write_bytes(data)
+        scratch.chmod(0o755)
+        scratch.replace(target)
+    return target
+
+
+def film_binary():
+    """The built helper, or one compiled here if this Mac can't run that one.
+
+    The built copy is the normal path: swiftc took 54 s on a loaded Mac, and on
+    2026-11-06 it failed outright on one with an old leftover modulemap.
+    """
+    if BUILT.exists():
+        target = cached_copy(BUILT, "hall-film")
+        if runs(target):
+            return str(target)
+    return compile_film()
+
+
+def runs(binary):
+    try:
+        r = subprocess.run([str(binary)], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "usage: hall_film" in r.stderr
+
+
+def compile_film():
+    want = hashlib.sha256(SOURCE.read_bytes()).hexdigest()[:12]
+    target = STATE / "cache" / f"hall-film-src-{want}"
+    if target.exists() and runs(target):
+        return str(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    say("Setting up the video tools. This takes about a minute, once.")
+    r = subprocess.run(["/usr/bin/swiftc", "-O", "-suppress-warnings", str(SOURCE), "-o", str(target)],
+                       capture_output=True, text=True)
+    if r.returncode or not runs(target):
+        stop("BLOCKED: this Mac can't run Hall's video helper or build it. Run `hall doctor` and send what it says to whoever gave you Hall.", 3)
+    return str(target)
+
+
+def film(*args, check_video=None):
+    if check_video is not None:
+        check_file(check_video)
+    r = subprocess.run([film_binary(), *[str(a) for a in args]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
+    if r.returncode:
+        stop(r.stderr.strip() or f"The video helper failed. {VIDEO_HINT}")
+    return json.loads(r.stdout)
+
+
+def check_file(path):
+    p = Path(path).expanduser()
+    if not p.exists():
+        stop(f"Can't find {path}. Drag the file into the window to paste its full path.")
+    if p.is_dir():
+        stop(f"{path} is a folder. Give one video file.")
+    if p.stat().st_size == 0:
+        stop(f"{path} is empty.")
+
+
+def out_dir(video, given):
+    d = Path(given).expanduser() if given else OUT_ROOT / re.sub(r"[^\w .-]+", "_", Path(video).stem).strip()[:80]
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        stop(f"Can't write to {d}: {e.strerror}. Pick another folder with --out.")
+    return d
+
+
+def timecode(seconds, fps=0):
+    """h:mm:ss, or h:mm:ss:ff with a frame rate. Counted from the start of the
+    file, which won't match a source timecode track in the file."""
+    seconds = max(0.0, seconds)
+    if fps:
+        rate = max(1, round(fps))
+        frames = round(seconds * rate)
+        whole, ff = divmod(frames, rate)
+    else:
+        whole, ff = int(seconds), 0
+    m, s = divmod(whole, 60)
+    h, m = divmod(m, 60)
+    base = f"{h}:{m:02d}:{s:02d}"
+    return f"{base}:{ff:02d}" if fps else base
+
+
+def seconds_from(text):
+    text = text.strip()
+    if re.fullmatch(r"\d+(\.\d+)?", text):
+        return float(text)
+    if not re.fullmatch(r"\d+(:\d+){1,3}(\.\d+)?", text):
+        stop(f"{text} isn't a time. Use 90, or 1:30, or 0:01:30.")
+    parts = [float(p) for p in text.split(":")]
+    if len(parts) == 4:  # h:mm:ss:ff has no rate here, so frames can't be placed
+        stop(f"{text} has frames in it. Use h:mm:ss, like 0:01:30.")
+    total = 0.0
+    for part in parts:
+        total = total * 60 + part
+    return total
+
+
+def frames_cmd(args):
+    info = film("probe", args.video, check_video=args.video)
+    length = float(info["seconds"])
+    if length <= 0:
+        stop("This video has no length macOS can read.")
+    if args.every and args.count:
+        stop("Pick one: --every or --count.")
+    if args.every is not None and args.every <= 0:
+        stop("--every needs a number of seconds above 0.")
+    if args.count is not None and args.count <= 0:
+        stop("--count needs a number above 0.")
+    if args.every:
+        count = max(1, int(length / args.every + 1e-9))
+        times = [i * args.every for i in range(count)]
+    else:
+        count = args.count or DEFAULT_FRAMES
+        # Evenly spaced from the middle of each slice, so frame one isn't a black head.
+        times = [length * (i + 0.5) / count for i in range(count)]
+    if count > MOST_FRAMES:
+        stop(f"That's {count} frames, more than anyone can read. Keep it under {MOST_FRAMES} with a bigger --every or a smaller --count.")
+    d = out_dir(args.video, args.out)
+    r = film("sheet", args.video, d / "frames", SHEET_COLS, PER_SHEET, SHEET_WIDTH, Path(args.video).name,
+             ",".join(f"{t:.3f}" for t in times), "\n".join(timecode(t) for t in times))
+    say(f"{Path(args.video).name}: {timecode(length)} long, {info['width']}x{info['height']}, {info['fps']:g} fps, {info['codec']}")
+    say(f"{r['frames']} frames on {len(r['sheets'])} sheet{'s' if len(r['sheets']) != 1 else ''}:")
+    for s in r["sheets"]:
+        say(f"  {s}")
+    if r["missing"]:
+        say(f"{r['missing']} frames couldn't be read and show as gray squares.")
+
+
+def shots_cmd(args):
+    info = film("probe", args.video, check_video=args.video)
+    length = float(info["seconds"])
+    if length <= 0:
+        stop("This video has no length macOS can read.")
+    say(f"Reading the cut of {Path(args.video).name}. A feature takes a few minutes, a short takes seconds.")
+    r = subprocess.run([film_binary(), "shots", str(args.video), str(args.threshold)],
+                       stdout=subprocess.PIPE, encoding="utf-8", errors="replace")
+    if r.returncode:
+        stop(f"Couldn't read the cut. {VIDEO_HINT}")
+    data = json.loads(r.stdout)
+    fps = float(data.get("fps") or 0)
+    starts = [0.0] + [c for c in data["cuts"]]
+    ends = starts[1:] + [length]
+    shots = [(i + 1, a, b) for i, (a, b) in enumerate(zip(starts, ends)) if b > a]
+    d = out_dir(args.video, args.out)
+    csv = d / "shots.csv"
+    lines = ["shot,in,out,seconds"] + [f"{n},{timecode(a, fps)},{timecode(b, fps)},{b - a:.2f}" for n, a, b in shots]
+    csv.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    times = [(a + b) / 2 for _, a, b in shots]
+    sheet = film("sheet", args.video, d / "shots", SHEET_COLS, PER_SHEET, SHEET_WIDTH, f"{Path(args.video).name}: one frame per shot",
+                 ",".join(f"{t:.3f}" for t in times), "\n".join(f"#{n}  {timecode(a)}  {b - a:.1f}s" for n, a, b in shots))
+    lengths = sorted(b - a for _, a, b in shots)
+    median = lengths[len(lengths) // 2]
+    longest = max(shots, key=lambda s: s[2] - s[1])
+    say(f"{len(shots)} shots in {timecode(length)}. Average {length / len(shots):.1f}s, median {median:.1f}s, longest is #{longest[0]} at {longest[2] - longest[1]:.1f}s.")
+    say(f"  {csv}")
+    for s in sheet["sheets"]:
+        say(f"  {s}")
+    say("This finds hard cuts. A dissolve or a slow fade won't show up as a cut, and a hard flash can show up as one, so check it against your eye.")
+    say("Times count from the start of this file, so they won't match source timecode.")
+
+
+def still_cmd(args):
+    check_file(args.video)
+    at = seconds_from(args.time)
+    if args.out:
+        out = Path(args.out).expanduser()
+        if out.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+            stop("--out has to end in .jpg or .png.")
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            stop(f"Can't write to {out.parent}: {e.strerror}.")
+    else:
+        out = out_dir(args.video, None) / f"still-{timecode(at).replace(':', '-')}.jpg"
+    r = film("still", args.video, at, out)
+    say(f"{r['width']}x{r['height']} frame from {timecode(float(r['seconds']))}:")
+    say(f"  {r['path']}")
+
+
+def cutout_cmd(args):
+    p = Path(args.picture).expanduser()
+    if not p.exists():
+        stop(f"Can't find {args.picture}. Drag the file into the window to paste its full path.")
+    if p.is_dir():
+        stop(f"{args.picture} is a folder. Give one picture.")
+    if args.out:
+        out = Path(args.out).expanduser()
+        if out.suffix.lower() != ".png":
+            stop("--out has to end in .png, since only a .png keeps the see-through background.")
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            stop(f"Can't write to {out.parent}: {e.strerror}.")
+    else:
+        out = out_dir(str(p), None) / f"{p.stem}-cutout.png"
+    r = film("cutout", p, out)
+    say(f"Cut out {r['subjects']} subject{'s' if r['subjects'] != 1 else ''} at {r['width']}x{r['height']}:")
+    say(f"  {r['path']}")
+    say("Check the edges, hair especially. Apple's Vision picks what it thinks the subject is.")
+
+
+# base.en: 148 MB and about as far as a first download should go. Its hash is the
+# one Hugging Face's git storage lists for this file, read and matched on 2026-11-06.
+MODEL_NAME = "ggml-base.en.bin"
+MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/" + MODEL_NAME
+MODEL_SHA256 = "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002"
+CURL = "/usr/bin/curl"
+
+
+def sha256_of(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def speech_model():
+    model = STATE / "models" / MODEL_NAME
+    if model.exists():
+        return model
+    model.parent.mkdir(parents=True, exist_ok=True)
+    part = model.with_suffix(".part")
+    say("Downloading the speech model, 148 MB, once. It stays on this Mac.")
+    r = subprocess.run([CURL, "-fL", "-sS", "-C", "-", "--retry", "2", "--max-time", "1800", "-o", str(part), MODEL_URL])
+    if r.returncode:
+        stop("Couldn't download the speech model. Check the internet and run this again, it picks up where it stopped.")
+    if sha256_of(part) != MODEL_SHA256:
+        part.unlink()
+        stop("The speech model that came down isn't the right file, so Hall threw it away. Run this again in a bit.")
+    part.replace(model)
+    return model
+
+
+def srt_seconds(stamp):
+    h, m, rest = stamp.split(":")
+    return int(h) * 3600 + int(m) * 60 + float(rest.replace(",", "."))
+
+
+def transcript_cmd(args):
+    check_file(args.video)
+    d = out_dir(args.video, args.out)
+    # Decode first: no point downloading 148 MB for a file with no sound in it.
+    tmp_holder = tempfile.TemporaryDirectory()
+    wav = Path(tmp_holder.name) / "sound.wav"
+    film("audio", args.video, wav)
+    model = speech_model()
+    say(f"Listening to {Path(args.video).name}. A short takes a minute or two, longer on an older Mac.")
+    with tmp_holder:
+        base = [str(cached_copy(WHISPER_BUILT, "hall-whisper")), "-m", str(model), "-f", str(wav), "-l", "en", "-osrt", "-of", str(d / "transcript"), "-np"]
+        r = subprocess.run(base, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
+        if r.returncode:
+            # The Mac's graphics chip can refuse the work. Slower without it, same words.
+            r = subprocess.run(base + ["-ng"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
+        if r.returncode:
+            stop("Couldn't turn the sound into text on this Mac. Run `hall doctor` and send what it says to whoever gave you Hall.", 3)
+    srt = d / "transcript.srt"
+    text = srt.read_text(encoding="utf-8", errors="replace") if srt.exists() else ""
+    cues = re.findall(r"(\d\d:\d\d:\d\d,\d+) --> [^\n]+\n(.*?)(?:\n\n|\Z)", text, re.S)
+    lines = [(srt_seconds(a), " ".join(b.split())) for a, b in cues if b.strip()]
+    if not lines:
+        say("Hall couldn't hear any words in this. It may be music or sound with no speech.")
+        return
+    out = d / "transcript.txt"
+    out.write_text("\n".join(f"[{timecode(t)}] {w}" for t, w in lines) + "\n", encoding="utf-8")
+    say(f"{len(lines)} lines:")
+    say(f"  {out}")
+    say(f"  {srt}  (imports into Premiere as captions)")
+    say("English only. Names get misheard, and music or silence can come back as words nobody said, so check a line before you quote it.")
+
+
+YOUTUBE_ID = re.compile(r"(?:youtu\.be/|youtube\.com/(?:watch\?(?:[^#]*&)?v=|shorts/|live/|embed/))([\w-]{11})")
+# The Android client still lists caption tracks with no sign-in. Same call the
+# youtube-transcript-api package makes (MIT), read 2026-11-06. It worked on two
+# videos that day and it's YouTube's private API, so it can stop without notice.
+YOUTUBE_CLIENT = {"clientName": "ANDROID", "clientVersion": "20.10.38"}
+
+
+def curl(url, body=None):
+    cmd = ["/usr/bin/curl", "-sS", "--fail", "--max-time", "25", "-A", "com.google.android.youtube/20.10.38 (Linux; U; Android 14)"]
+    if body is not None:
+        cmd += ["-H", "Content-Type: application/json", "--data-binary", "@-"]
+    r = subprocess.run(cmd + [url], input=body, capture_output=True, encoding="utf-8", errors="replace")
+    if r.returncode:
+        stop("Couldn't reach YouTube. Check the internet and try again.")
+    return r.stdout
+
+
+def captions_cmd(args):
+    target = args.url.strip()
+    m = YOUTUBE_ID.search(target)
+    if m:
+        vid = m.group(1)
+    elif re.fullmatch(r"[\w-]{11}", target) and not Path(target).exists():
+        vid = target
+    elif Path(target).expanduser().exists():
+        stop("Hall reads captions from YouTube links. For a file on your Mac, use `hall transcript`.")
+    else:
+        stop("That doesn't look like a YouTube link.")
+    raw = curl("https://www.youtube.com/youtubei/v1/player", json.dumps({"context": {"client": YOUTUBE_CLIENT}, "videoId": vid}))
+    try:
+        player = json.loads(raw)
+    except ValueError:
+        stop("YouTube sent something Hall can't read. It may have changed how this works.")
+    status = (player.get("playabilityStatus") or {})
+    if status.get("status") not in (None, "OK"):
+        stop(f"YouTube says: {status.get('reason') or status.get('status')}")
+    tracks = ((player.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks") or []
+    title = (player.get("videoDetails") or {}).get("title", vid)
+    if not tracks:
+        stop(f"{title} has no captions on YouTube, so there's nothing to read.")
+    picked = next((t for t in tracks if t.get("languageCode") == args.lang), None) or next((t for t in tracks if (t.get("languageCode") or "").startswith(args.lang)), None) or tracks[0]
+    xml = curl(picked["baseUrl"].replace("&fmt=srv3", ""))
+    cues = re.findall(r'<text start="([\d.]+)"[^>]*>(.*?)</text>', xml, re.S)
+    if not cues:
+        stop(f"YouTube listed captions for {title} but sent none back. Try again in a minute.")
+    auto = " (auto-generated, so names and terms can be wrong)" if picked.get("kind") == "asr" else ""
+    say(f"{title}, {picked.get('languageCode')}{auto}")
+    say()
+    words = []
+    for start, text in cues:
+        clean = html.unescape(html.unescape(re.sub(r"<[^>]+>", "", text))).replace("\n", " ").strip()
+        if not clean:
+            continue
+        if args.timestamps:
+            say(f"[{timecode(float(start))}] {clean}")
+        else:
+            words.append(clean)
+    if words:
+        say(" ".join(words))
+
+
+def read_draft(path):
+    p = Path(path).expanduser()
+    if not p.exists():
+        stop(f"Can't find {path}. Drag the file into the window to paste its full path, or use --stdin.")
+    if p.is_dir():
+        stop(f"{path} is a folder. Give one file.")
+    if p.suffix.lower() in (".docx", ".doc", ".rtf", ".rtfd", ".odt", ".html", ".webarchive"):
+        # textutil ships with every Mac and reads what Word and Pages export.
+        r = subprocess.run(["/usr/bin/textutil", "-convert", "txt", "-stdout", str(p)], capture_output=True, encoding="utf-8", errors="replace")
+        if r.returncode:
+            stop(f"Couldn't read {p.name}. Save it as .docx or .txt and try again.")
+        return r.stdout
+    if p.suffix.lower() in (".pdf", ".pages", ".key", ".mov", ".mp4", ".jpg", ".png"):
+        stop(f"Hall can't read {p.suffix} drafts here. Export it as .docx or .txt, or paste it with --stdin.")
+    try:
+        return p.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        stop(f"{p.name} isn't plain text. Export it as .docx or .txt.")
+
+
+def check_cmd(args):
+    if args.stdin == bool(args.file):
+        stop("Give one file, or --stdin to paste text.")
+    text = sys.stdin.read() if args.stdin else read_draft(args.file)
+    if not text.strip():
+        stop("That draft is empty.")
+    with tempfile.TemporaryDirectory() as tmp:
+        draft = Path(tmp) / "draft.txt"
+        draft.write_text(text, encoding="utf-8")
+        cmd = [sys.executable, str(ROOT / "bin" / "slop-check"), str(draft), "--json"] + (["--essay"] if args.essay else [])
+        r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", env=dict(os.environ, PYTHONUTF8="1"))
+    if r.returncode not in (0, 1) or not r.stdout.strip():
+        stop(f"The check failed: {r.stderr.strip()[:200]}")
+    data = json.loads(r.stdout)
+    rows = data if isinstance(data, list) else data.get("files") or [data]
+    row = rows[0]
+    findings = row.get("findings") or row.get("issues") or []
+    lines = text.splitlines()
+    say(f"Flagged {len(findings)} thing{'s' if len(findings) != 1 else ''} in {sum(1 for l in lines if l.strip())} lines. These are patterns that read generated, never proof of anything.")
+    say("Keep any line that's really yours, and no tool can tell a reader you wrote it.")
+    if not findings:
+        return
+    say()
+    for f in findings:
+        line = f.get("line")
+        quoted = ""
+        if isinstance(line, int) and 0 < line <= len(lines):
+            quoted = lines[line - 1].strip()
+            quoted = quoted if len(quoted) <= 100 else quoted[:97] + "..."
+        say(f"line {line}: {f.get('why') or f.get('explanation') or f.get('message') or f.get('rule') or f.get('id')}")
+        if quoted:
+            say(f"  {quoted}")
+
+
+def guide_cmd(_):
+    text = GUIDE.read_text(encoding="utf-8")
+    say(re.sub(r"\A---.*?---\s*", "", text, count=1, flags=re.S).rstrip())
+
+
+def run_quiet(cmd, timeout=10):
+    """A setup check's command: its exit code and output, never a hang or a crash."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return None, ""
+
+
+def setup_checks():
+    """The steps a bare Mac goes through before Hall works, in the order they have to happen.
+
+    Each is (passed, what it says when it passes, what it says when it doesn't, the fix).
+    On 2026-11-06 the first outside student's setup lived in texts: four paste prompts and seven links in 26
+    minutes, and nobody could ask his Mac where it stood. This list is that answer.
+    """
+    checks = []
+    # The stub /usr/bin/git opens Apple's install dialog and exits non-zero until the
+    # command line tools land, which took about 13 minutes on that student's Mac.
+    code, _ = run_quiet([shutil.which("xcode-select") or "/usr/bin/xcode-select", "-p"])
+    tools = code == 0
+    checks.append((tools, "Apple's command line tools are in, so git works",
+                   "Apple's command line tools aren't in yet, so git can't run",
+                   "Run `xcode-select --install`, click Install, and wait about 15 minutes. If the window's already open, just wait for it"))
+    gh = shutil.which("gh") or next((str(c) for c in (Path.home() / ".local/bin/gh", Path("/opt/homebrew/bin/gh"), Path("/usr/local/bin/gh")) if c.exists()), None)
+    checks.append((bool(gh), "GitHub's gh tool is here", "GitHub's gh tool isn't installed",
+                   "Ask Claude: \"Install GitHub's gh tool into ~/.local/bin without Homebrew\""))
+    signed_in = False
+    if gh:
+        code, _ = run_quiet([gh, "auth", "status"])
+        signed_in = code == 0
+    # gh auth login hung with no terminal in the 11/6 rehearsal, so the fix names Terminal.
+    checks.append((signed_in, "this Mac is signed in to GitHub", "this Mac isn't signed in to GitHub",
+                   f"Open the Terminal app and paste `{gh or 'gh'} auth login --web --git-protocol https`, then type the code it shows into the GitHub page that opens. Then paste `{gh or 'gh'} auth setup-git`"))
+    name = run_quiet(["git", "config", "--global", "user.name"])[1] if tools else ""
+    email = run_quiet(["git", "config", "--global", "user.email"])[1] if tools else ""
+    checks.append((bool(name and email), f"git knows who you are ({name})", "git doesn't know your name and email yet",
+                   "Ask Claude: \"Set my git name and email to my GitHub username and its noreply address\""))
+    # A zip copy can't pull updates, which is how the first student's kit landed.
+    checkout = (ROOT / ".git").exists() or (ROOT.parent / ".git").exists()
+    checks.append((checkout, "this copy of Hall can pull updates", "this copy of Hall came from a zip, so it can't pull updates",
+                   "Ask Claude: \"Download my kit from GitHub into ~/code with gh, replacing the zip copy, and run its install again\""))
+    return checks
+
+
+def doctor_cmd(_):
+    bad = 0
+    total = 0
+    fixes = []
+    failing = []
+
+    def line(ok, text, fix=None):
+        nonlocal bad, total
+        total += 1
+        bad += 0 if ok else 1
+        if not ok:
+            failing.append(text.split(".")[0])
+            if fix:
+                fixes.append(fix)
+        say(f"{'ok  ' if ok else 'FAIL'} {text}")
+
+    say("Setup")
+    setup = setup_checks()
+    for ok, good, missing, fix in setup:
+        line(ok, good if ok else missing, fix)
+    say("")
+    say("Hall")
+    line(True, f"python {sys.version.split()[0]} at {sys.executable}")
+    r = subprocess.run(["/usr/bin/sw_vers", "-productVersion"], capture_output=True, text=True)
+    line(True, f"macOS {r.stdout.strip()}, {os.uname().machine}")
+    ok = False
+    try:
+        ok = BUILT.exists() and film_binary() is not None
+    except SystemExit:
+        ok = False
+    line(ok, "video helper runs" if ok else "video helper won't run on this Mac", "Tell whoever set you up: the video helper won't run on this Mac")
+    line((ROOT / "bin" / "slop-check").exists(), "draft check is here", "Run `bash install.sh` again from the Hall folder")
+    whisper_ok = False
+    if WHISPER_BUILT.exists():
+        try:
+            whisper_ok = subprocess.run([str(cached_copy(WHISPER_BUILT, "hall-whisper")), "-h"], capture_output=True, timeout=20).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            whisper_ok = False
+    line(whisper_ok, "transcripts can run" if whisper_ok else "transcripts won't run on this Mac", "Tell whoever set you up: transcripts won't run on this Mac")
+    model_there = (STATE / "models" / MODEL_NAME).exists()
+    say(f"     speech model {'is here' if model_there else 'downloads the first time you run hall transcript'}")
+    line(Path("/usr/bin/curl").exists(), "curl is here, for YouTube captions")
+    chrome = Path("/Applications/Google Chrome.app").exists() or (Path.home() / "Applications/Google Chrome.app").exists()
+    line(chrome, "Chrome is installed, for your Brightspace" if chrome else "Chrome is missing, and the school half needs it", "Install Chrome from google.com/chrome and sign in with your USC account")
+    # The install fixes both of these, so its fix comes first.
+    skill = Path.home() / ".claude" / "skills" / "hall" / "SKILL.md"
+    line(skill.exists(), "Claude can find Hall" if skill.exists() else "Claude can't find Hall yet. Run `bash install.sh` again from the Hall folder", "Run `bash install.sh` again from the Hall folder")
+    which = shutil.which("usc")
+    line(bool(which), "usc is on PATH" if which else "usc isn't on PATH yet. Open a new terminal window", "Open a new terminal window, or start a new Claude session")
+    say("")
+    if fixes:
+        say(f"Next: {fixes[0]}")
+        say("Then run hall doctor again.")
+    else:
+        say("Next: nothing. You're set up. Try: hall frames on any video, or usc lockin")
+    # After Caleb left on 11/6, three check-ins went unanswered for three days. Setup ends
+    # with the line to send back, so the person who helped knows without asking.
+    status = "all set" if not failing else "failing: " + "; ".join(failing)
+    say("")
+    say(f"Text this to whoever set you up: \"Hall doctor: {total - bad} of {total} pass, {status}\"")
+    sys.exit(1 if bad else 0)
+
+
+MENU = """Hall: your classes and what you make, on your own Mac.
+
+For what you make:
+  hall frames film.mov          contact sheets, so you or Claude can read a whole cut
+  hall shots film.mov           shot list of an edit, and one frame per shot
+  hall still film.mov 1:30      one full-size frame, for a poster or thumbnail
+  hall cutout still.jpg         lift the subject off the background, as a .png
+  hall transcript film.mov      what's said, with times, as text and .srt
+  hall captions "youtube link"  a video's captions, as text (keep the quotes)
+  hall check draft.docx         the lines that read generated, and why
+
+For school:
+  usc lockin                    your courses and what's due first
+  usc today                     the one thing to do next
+  usc week                      does your week fit the hours you have
+
+Or just ask Claude: "use Hall to make contact sheets of this film and tell me about the pacing."
+Add --help to any of these for more, or run hall doctor if something's off."""
+
+
+def main():
+    # Accents in a file name shouldn't crash a shell with no language set.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    if len(sys.argv) == 1:
+        say(MENU)
+        return
+    parser = argparse.ArgumentParser(prog="hall", description="The things Hall does for what you make. Run hall with nothing for the menu.")
+    sub = parser.add_subparsers(dest="command")
+    p = sub.add_parser("frames", help="contact sheets with a timecode on every frame")
+    p.add_argument("video")
+    p.add_argument("--every", type=float, help="one frame every this many seconds")
+    p.add_argument("--count", type=int, help="this many frames, evenly spaced")
+    p.add_argument("--out", help="folder to write to")
+    p.set_defaults(run=frames_cmd)
+    p = sub.add_parser("shots", help="shot list of an edit, and one frame per shot")
+    p.add_argument("video")
+    p.add_argument("--threshold", type=float, default=CUT_THRESHOLD, help="how big a jump counts as a cut, 0 to 1 (lower finds more)")
+    p.add_argument("--out", help="folder to write to")
+    p.set_defaults(run=shots_cmd)
+    p = sub.add_parser("still", help="one full-size frame")
+    p.add_argument("video")
+    p.add_argument("time", help="90, 1:30 or 0:01:30")
+    p.add_argument("--out", help="file to write, ending in .jpg or .png")
+    p.set_defaults(run=still_cmd)
+    p = sub.add_parser("cutout", help="lift the subject off the background")
+    p.add_argument("picture")
+    p.add_argument("--out", help="file to write, ending in .png")
+    p.set_defaults(run=cutout_cmd)
+    p = sub.add_parser("transcript", help="what's said in a video, with times, on this Mac")
+    p.add_argument("video")
+    p.add_argument("--out", help="folder to write to")
+    p.set_defaults(run=transcript_cmd)
+    p = sub.add_parser("captions", help="a YouTube video's captions as text")
+    p.add_argument("url")
+    p.add_argument("--timestamps", action="store_true", help="put the time on each line")
+    p.add_argument("--lang", default="en", help="language code, default en")
+    p.set_defaults(run=captions_cmd)
+    p = sub.add_parser("check", help="the lines in a draft that read generated")
+    p.add_argument("file", nargs="?")
+    p.add_argument("--stdin", action="store_true", help="read the draft from what you paste")
+    p.add_argument("--essay", action="store_true", help="also check for tells that show up in papers")
+    p.set_defaults(run=check_cmd)
+    p = sub.add_parser("guide", help="how to use Hall from Claude or any AI")
+    p.set_defaults(run=guide_cmd)
+    p = sub.add_parser("doctor", help="check this Mac can run all of it")
+    p.set_defaults(run=doctor_cmd)
+    args = parser.parse_args()
+    if not getattr(args, "run", None):
+        say(MENU)
+        return
+    if getattr(args, "video", None):
+        args.video = str(Path(args.video).expanduser())
+    args.run(args)
+
+
+if __name__ == "__main__":
+    main()

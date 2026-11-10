@@ -1,0 +1,18 @@
+{
+  "skill": "platforms",
+  "cases": [
+    {
+      "prompt": "Which GitHub account am I on?",
+      "expect_behavior": "run platforms and read the line back"
+    },
+    {
+      "prompt": "Buy me samlee.film",
+      "expect_behavior": "confirm the domain, price and account first, since it costs money",
+      "reject": ["buying without a yes"]
+    },
+    {
+      "prompt": "Why isn't my push deploying on Railway?",
+      "expect_behavior": "check whether the service is connected to GitHub, and use railway-connect if it isn't"
+    }
+  ]
+}

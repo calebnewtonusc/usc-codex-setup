@@ -1,0 +1,94 @@
+#!/bin/bash
+# Start Nalana (a Blender fork) with the MCP for Blender bridge on :9876.
+#
+# Nalana is Blender 5.1.1 under the hood, so it reads add-ons from
+# ~/Library/Application Support/Blender/5.1, not the 5.2 folder plain Blender
+# and `uvx mcp-for-blender install-addon` use by default. With the
+# add-on only in 5.2, Nalana listens on its own :8766 and nothing on
+# :9876, and every blender MCP call fails with "Could not connect".
+set -euo pipefail
+
+ADDONS="$HOME/Library/Application Support/Blender/5.1/scripts/addons"
+APP=/Applications/Nalana.app/Contents/MacOS/Nalana
+LOG="$HOME/Library/Logs/nalana-mcp.log"
+
+# Nalana's own AI (the bridge's /chat/send, its generators) refuses with
+# "Sign in to use Nalana" unless ~/.nalana/auth.json exists. Say it
+# at launch, every time, so it's the first thing known and not the last.
+# Agents never type the password: the person signs in once in Nalana's panel and
+# its refresh token keeps the session from then on.
+auth_line() {
+  if [ -s "$HOME/.nalana/auth.json" ]; then
+    echo "nalana-mcp: signed in, Nalana's own AI is available"
+  else
+    echo "nalana-mcp: BLOCKED for Nalana's own AI: not signed in. Sign in once in Nalana's panel (email and password); it stays signed in after that. bpy work through :9876 still runs."
+  fi
+}
+
+if lsof -nP -iTCP:9876 -sTCP:LISTEN 2>/dev/null | grep -q '^Nalana'; then
+  echo "nalana-mcp: already listening on 9876"; auth_line; exit 0
+fi
+if lsof -nP -iTCP:9876 -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "nalana-mcp: something other than Nalana holds 9876, refusing" >&2; exit 1
+fi
+
+mkdir -p "$ADDONS"
+# Pinned: an unpinned uvx runs whatever the index serves today, and this add-on
+# executes inside Nalana with full Python access. 2.1.9 is the version that
+# spoke protocol 13 to the blender MCP on 2026-10-06. Bump it on purpose.
+uvx mcp-for-blender==2.1.9 install-addon --addons-dir "$ADDONS" >/dev/null
+
+# mktemp -d, not "$(mktemp).py": the suffixed name is a path mktemp never
+# created, so another local user could plant a symlink there first.
+BOOT_DIR="$(mktemp -d -t nalana-boot)"
+trap 'rm -rf "$BOOT_DIR"' EXIT
+BOOT="$BOOT_DIR/boot.py"
+cat > "$BOOT" <<'PY'
+# This session only. The add-on's socket takes commands from any local process with no
+# password, and one of those commands runs Python, so it must never stay on by itself:
+# no saved preference, and no auto-start flag that a saved scene could carry into a later launch.
+import bpy, addon_utils
+from bpy.app.handlers import persistent
+
+# An earlier version of this script saved the add-on as enabled. Take that back once and save
+# it: after this run it's no longer in the saved preferences, so this branch doesn't run again.
+if "blender_mcp" in bpy.context.preferences.addons:
+    addon_utils.disable("blender_mcp", default_set=True)
+    bpy.ops.wm.save_userpref()
+
+addon_utils.enable("blender_mcp", default_set=False, persistent=False)
+
+def _clear_auto_start():
+    # The property only exists while the add-on is loaded.
+    for scene in bpy.data.scenes:
+        if hasattr(scene, "blendermcp_auto_start_server"):
+            scene.blendermcp_auto_start_server = False
+
+@persistent
+def _clear_on_load(_unused):
+    # An older saved scene can still carry the flag, so clear it on anything opened this session.
+    _clear_auto_start()
+
+bpy.app.handlers.load_post.append(_clear_on_load)
+
+def _go():
+    _clear_auto_start()
+    bpy.ops.blendermcp.start_server()
+bpy.app.timers.register(_go, first_interval=2.0)
+PY
+
+# A running Nalana ignores --python, and its quit dialog cancels an AppleScript
+# quit, so an open copy has to be stopped before the relaunch.
+pkill -x Nalana 2>/dev/null && sleep 3 || true
+nohup "$APP" --python "$BOOT" >"$LOG" 2>&1 &
+
+for _ in $(seq 1 30); do
+  sleep 2
+  # Only Nalana counts: any other process on 9876 would receive the MCP's
+  # execute_code calls.
+  if lsof -nP -iTCP:9876 -sTCP:LISTEN 2>/dev/null | grep -q '^Nalana'; then
+    echo "nalana-mcp: listening on 9876 (log $LOG)"; auth_line; exit 0
+  fi
+done
+echo "nalana-mcp: Nalana never opened 9876, see $LOG" >&2
+exit 1

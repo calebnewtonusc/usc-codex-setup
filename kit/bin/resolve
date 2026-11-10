@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""resolve: answer a fact question from what's on hand, before asking a person.
+
+    resolve "city and zip for 2849 Sunset Blvd"
+    resolve "email" --about "Sam Reed"
+
+Never ask a person for something one lookup away. One call reads your Contacts, your
+notes in ~/brain and a US address completion, and prints each answer with where it
+came from. Nothing found means ask, and say what was checked.
+
+Read only. Nothing here writes, sends or signs in.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+BRAIN = Path(os.environ.get("KIT_BRAIN") or HOME / "brain")
+TIMEOUT = 20
+STREET = re.compile(r"\b\d{1,6}\s+[A-Z0-9][\w.'-]*(?:\s+[\w.'-]+){0,4}?\s+"
+                    r"(?:St|Street|Ave|Avenue|Dr|Drive|Rd|Road|Blvd|Boulevard|Ln|Lane|Way|Ct|Court|Pl|Place|"
+                    r"Pkwy|Parkway|Cir|Circle|Ter|Terrace|Hwy|Highway)\b\.?", re.I)
+STATES = {"AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California",
+          "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware", "FL": "Florida", "GA": "Georgia",
+          "HI": "Hawaii", "ID": "Idaho", "IL": "Illinois", "IN": "Indiana", "IA": "Iowa", "KS": "Kansas",
+          "KY": "Kentucky", "LA": "Louisiana", "ME": "Maine", "MD": "Maryland", "MA": "Massachusetts",
+          "MI": "Michigan", "MN": "Minnesota", "MS": "Mississippi", "MO": "Missouri", "MT": "Montana",
+          "NE": "Nebraska", "NV": "Nevada", "NH": "New Hampshire", "NJ": "New Jersey", "NM": "New Mexico",
+          "NY": "New York", "NC": "North Carolina", "ND": "North Dakota", "OH": "Ohio", "OK": "Oklahoma",
+          "OR": "Oregon", "PA": "Pennsylvania", "RI": "Rhode Island", "SC": "South Carolina",
+          "SD": "South Dakota", "TN": "Tennessee", "TX": "Texas", "UT": "Utah", "VT": "Vermont",
+          "VA": "Virginia", "WA": "Washington", "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming"}
+# Metro names people say instead of a state. Extend when a lookup misses one.
+CITIES = {"dallas": "TX", "austin": "TX", "houston": "TX", "los angeles": "CA", "usc": "CA", "pasadena": "CA",
+          "san francisco": "CA", "phoenix": "AZ", "seattle": "WA", "boston": "MA", "chicago": "IL", "new york": "NY"}
+
+
+def fetch_json(url: str):
+    req = urllib.request.Request(url, headers={"User-Agent": "kit-resolve"})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            return json.loads(r.read())
+    except (OSError, ValueError):
+        return None
+
+
+def states_in(text: str) -> list[str]:
+    """US states a block of text points at, by code, name or a known city, in order."""
+    out = []
+    low = (text or "").lower()
+    for code, name in STATES.items():
+        # A bare " UT" is the University of Texas as often as Utah, so a code
+        # counts only in address shape: ", TX" or "TX 76054".
+        if re.search(rf"\b{name.lower()}\b", low) or re.search(rf",\s*{code}\b|\b{code}\s+\d{{5}}\b", text or ""):
+            out.append(code)
+    for city, code in CITIES.items():
+        if re.search(rf"\b{re.escape(city)}\b", low):
+            out.append(code)
+    return list(dict.fromkeys(out))
+
+
+def street_in(text: str) -> str:
+    m = STREET.search(text or "")
+    return m.group(0).strip().rstrip(".") if m else ""
+
+
+def complete_address(street: str, states: list[str], fetch=fetch_json) -> list[dict]:
+    """US Census geocoder: a street plus a state comes back as one exact postal address."""
+    found = []
+    for st in states or [""]:
+        q = f"{street}, {st}" if st else street
+        url = ("https://geocoding.geo.census.gov/geocoder/locations/onelineaddress?benchmark=Public_AR_Current"
+               "&format=json&address=" + urllib.parse.quote(q))
+        d = fetch(url) or {}
+        want = street.lower().split()[:2]  # house number and the street's first word
+        for m in ((d.get("result") or {}).get("addressMatches") or [])[:3]:
+            addr = m.get("matchedAddress")
+            # The geocoder fuzzes and can return a similar street in another city.
+            # Only the same number and street count.
+            if not addr or addr.lower().split()[:2] != want:
+                continue
+            if addr not in {f["answer"] for f in found}:
+                found.append({"answer": addr.title().replace(", Tx,", ", TX").replace(", Ca,", ", CA"),
+                              "source": f"US Census geocoder for \"{q}\""})
+    return found
+
+
+# Your notes. Big exports don't belong in the walk, which is why files over 5 MB are skipped.
+FACT_STORES = (".",)
+TEXT = (".md", ".csv", ".json", ".jsonl", ".txt", ".yaml", ".yml")
+
+
+def brain_lines(terms: list[str], limit: int = 8, keep=None) -> list[str]:
+    """Lines in the brain's fact stores that mention every term."""
+    rows = []
+    low_terms = [t.lower() for t in terms if t]
+    for rel in FACT_STORES:
+        base = BRAIN / rel
+        files = [base] if base.is_file() else sorted(base.rglob("*")) if base.is_dir() else []
+        for f in files:
+            if not f.is_file() or f.suffix not in TEXT or f.stat().st_size > 5_000_000:
+                continue
+            try:
+                for line in f.read_text(errors="replace").splitlines():
+                    low = line.lower()
+                    if all(t in low for t in low_terms) and (keep is None or keep(line)):
+                        rows.append(line[:400])
+                        if len(rows) >= limit:
+                            return rows
+            except OSError:
+                continue
+    return rows
+
+
+def contact_card(name: str) -> list[dict]:
+    """Emails and phones from your own Contacts. Needs Full Disk Access; without it, nothing."""
+    out = []
+    parts = name.split()
+    sources = HOME / "Library/Application Support/AddressBook/Sources"
+    for db in sorted(sources.glob("*/AddressBook-v22.abcddb")) if sources.is_dir() else []:
+        try:
+            con = sqlite3.connect(f"file:{urllib.parse.quote(str(db))}?mode=ro", uri=True)
+            for table, column, label in (("ZABCDEMAILADDRESS", "ZADDRESS", "email"), ("ZABCDPHONENUMBER", "ZFULLNUMBER", "phone")):
+                rows = con.execute(
+                    f"SELECT r.ZFIRSTNAME, r.ZLASTNAME, t.{column} FROM {table} t JOIN ZABCDRECORD r ON t.ZOWNER = r.Z_PK"
+                    " WHERE lower(r.ZFIRSTNAME) = lower(?) AND lower(coalesce(r.ZLASTNAME, '')) = lower(?)",
+                    (parts[0], parts[-1] if len(parts) > 1 else "")).fetchall()
+                for first, last, value in rows:
+                    if value:
+                        out.append({"answer": f"{label}: {value}", "source": f"Contacts card \"{first} {last or ''}\"".replace(' "', ' "')})
+            con.close()
+        except sqlite3.Error:
+            continue
+    return out
+
+
+def resolve(question: str, about: str = "", fetch=fetch_json, context: str = "") -> dict:
+    answers, checked = [], []
+    about = " ".join((about or "").split())
+    if about:
+        checked += ["Contacts", "~/brain"]
+        answers += contact_card(about)
+        # The whole name, in order. Any line holding both words in any order can
+        # answer with another person who shares a last name. A CSV row whose first
+        # field is the first name and one of the next three is the last name counts too.
+        parts = about.split()
+        named = re.compile(r"\b" + r"\s+".join(map(re.escape, parts)) + r"\b", re.I)
+
+        def names_them(line):
+            if named.search(line):
+                return True
+            if len(parts) > 1 and "," in line:
+                fields = [f.strip().strip('"').lower() for f in line.split(",")[:4]]
+                return fields[0] == parts[0].lower() and parts[-1].lower() in fields[1:]
+            return False
+
+        context += "\n".join(brain_lines([parts[-1], parts[0]], keep=names_them))
+        for r in brain_lines([parts[-1], parts[0]], limit=3,
+                             keep=lambda l: names_them(l) and bool(street_in(l))):
+            m = re.search(STREET.pattern + r"[^|\n\"]{0,40}?\b\d{5}\b", r, re.I)
+            answers.append({"answer": (m.group(0) if m else street_in(r)).strip(), "source": "~/brain"})
+    street = street_in(question)
+    loose = re.search(r"\b(\d{2,6}\s+[A-Z][a-z]+)\b(?!\s+(?:St|Street|Ave|Dr|Rd|Ln|Ct|Way|Blvd)\b)", question)
+    states = list(dict.fromkeys(states_in(question) + states_in(context)))
+    if street:
+        checked.append("US Census geocoder")
+        answers += complete_address(street, states, fetch)
+    elif loose:
+        # A street with no suffix. Try the common ones; only an exact number and street name counts.
+        checked.append("US Census geocoder")
+        hits = []
+        for st in states[:4]:
+            for suffix in ("Dr", "St", "Ave", "Rd", "Ln", "Ct", "Way", "Blvd"):
+                hits = complete_address(f"{loose.group(1)} {suffix}", [st], fetch)
+                if hits:
+                    break
+            if hits:
+                answers += hits
+                break
+    return {"question": question, "about": about, "answers": answers, "checked": checked}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="resolve", description=__doc__.splitlines()[0])
+    ap.add_argument("question")
+    ap.add_argument("--about", default="", help="the person or organization it's about")
+    ap.add_argument("--context", default="", help="surrounding text to mine for a state or a name")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    r = resolve(a.question, a.about, context=a.context)
+    if a.json:
+        print(json.dumps(r, indent=1))
+    else:
+        for x in r["answers"]:
+            print(f"{x['answer']}\n  from {x['source']}")
+        if not r["answers"]:
+            print(f"Nothing found. Checked: {', '.join(r['checked']) or 'nothing applied'}. Ask, and say that.")
+    return 0 if r["answers"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

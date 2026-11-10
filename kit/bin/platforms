@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""platforms: every outside account your projects use, signed in or not, and the fix.
+
+    platforms              one line each: connected (as who), or what to do
+    platforms --json       the same, for a machine
+
+Reads only. Each check asks that platform's own command line who you are, and no
+token ever gets printed. A tool that isn't installed says so, and that's fine unless
+a project needs it.
+"""
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+
+# name, command, what it asks, how to install, how to sign in
+PLATFORMS = (
+    ("GitHub", "gh", ["auth", "status"], "comes with the kit", "gh auth login --web"),
+    ("Railway", "railway", ["whoami"], "brew install railway", "railway login"),
+    ("Vercel", "vercel", ["whoami"], "npm install -g vercel", "vercel login"),
+    ("Cloudflare", "wrangler", ["whoami"], "npm install -g wrangler", "wrangler login"),
+    ("Supabase", "supabase", ["projects", "list"], "brew install supabase/tap/supabase", "supabase login"),
+)
+# A slow network shouldn't hang a status check. guessed, never measured.
+TIMEOUT_S = 15
+TOKEN = re.compile(r"\b(gh[pousr]_\w+|sk[-_]\w+|eyJ[\w-]+\.[\w-]+\.[\w-]+)")
+
+
+def who(output):
+    """The account name in a CLI's answer, with anything shaped like a token removed."""
+    text = TOKEN.sub("[hidden]", output)
+    found = re.search(r"(?:account|Logged in as|logged in to \S+ as)\s+([\w.@-]+)", text, re.I)
+    if found:
+        return found.group(1)
+    email = re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", text)
+    if email:
+        return email.group(0)
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    return lines[0][:60] if len(lines) == 1 else ""
+
+
+def check(row, which=shutil.which, run=subprocess.run):
+    name, command, args, install, login = row
+    if not which(command):
+        return {"platform": name, "state": "not installed", "fix": install}
+    try:
+        done = run([command] + args, capture_output=True, text=True, timeout=TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return {"platform": name, "state": "no answer", "fix": "check the wifi and try again"}
+    except OSError as err:
+        return {"platform": name, "state": "couldn't run", "fix": str(err)}
+    if done.returncode != 0:
+        return {"platform": name, "state": "signed out", "fix": login}
+    return {"platform": name, "state": "connected", "as": who(done.stdout + done.stderr)}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="platforms", description=__doc__.splitlines()[0])
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    rows = [check(r) for r in PLATFORMS]
+    if a.json:
+        print(json.dumps(rows, indent=1))
+        return 0
+    for r in rows:
+        tail = f"as {r['as']}" if r.get("as") else f"fix: {r['fix']}" if r.get("fix") else ""
+        print(f"{r['platform']:<11} {r['state']:<14} {tail}".rstrip())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

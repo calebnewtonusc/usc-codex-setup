@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""repo-graph: one deduped list of every GitHub repo your files name.
+
+The same repo shows up in notes and link lists under different casing, with .git on
+the end, or in a longer URL. This gives one row per repo, with every place it's named
+and whether a list marked it as used, rejected or for later.
+
+    repo-graph notes.md links.md ~/brain          read files and folders, print JSON lines
+    repo-graph --out repos.jsonl notes.md         write them to a file
+    repo-graph --stats notes.md                   counts only
+
+A status comes from words on the same line. It's a hint, not a verdict: anything
+without one is "untriaged".
+"""
+import argparse
+import json
+import os
+import re
+import sys
+
+REPO = re.compile(r"github\.com[/:]([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})")
+NOT_OWNERS = {"orgs", "topics", "search", "marketplace", "features", "settings", "sponsors", "login", "notifications"}
+USED = re.compile(r"\b(used|using|installed|vendored|forked)\b", re.I)
+REJECTED = re.compile(r"\b(rejected|skip|skipped|won't use|dropped)\b", re.I)
+LATER = re.compile(r"\b(later|someday|to try)\b", re.I)
+TEXT = (".md", ".txt", ".csv", ".json", ".jsonl", ".html", ".yml", ".yaml", ".sh", ".py")
+MAX_BYTES = 5_000_000
+
+
+def files_in(paths):
+    for path in paths:
+        path = os.path.expanduser(path)
+        if os.path.isfile(path):
+            yield path
+        elif not os.path.isdir(path):
+            print(f"repo-graph: no such file or folder: {path}", file=sys.stderr)
+        else:
+            for root, dirs, names in os.walk(path):
+                dirs[:] = [d for d in dirs if not d.startswith(".") and d != "node_modules"]
+                for name in sorted(names):
+                    if name.endswith(TEXT):
+                        yield os.path.join(root, name)
+
+
+def canonical(owner, name):
+    name = re.sub(r"\.git$", "", name.rstrip("."))
+    if owner.lower() in NOT_OWNERS or not name:
+        return None
+    return f"{owner.lower()}/{name.lower()}"
+
+
+def build(paths):
+    nodes = {}
+    for path in files_in(paths):
+        try:
+            if os.path.getsize(path) > MAX_BYTES:
+                continue
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            continue
+        for n, line in enumerate(lines, 1):
+            for owner, name in REPO.findall(line):
+                key = canonical(owner, name)
+                if not key:
+                    continue
+                row = nodes.setdefault(key, {"repo": key, "status": "untriaged", "seen": []})
+                row["seen"].append(f"{path}:{n}")
+                # Used beats rejected beats later, whichever line came first.
+                if USED.search(line):
+                    row["status"] = "used"
+                elif REJECTED.search(line) and row["status"] != "used":
+                    row["status"] = "rejected"
+                elif LATER.search(line) and row["status"] == "untriaged":
+                    row["status"] = "later"
+    return [nodes[k] for k in sorted(nodes)]
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="repo-graph", description=__doc__.splitlines()[0])
+    ap.add_argument("paths", nargs="+")
+    ap.add_argument("--out")
+    ap.add_argument("--stats", action="store_true")
+    a = ap.parse_args(argv)
+    rows = build(a.paths)
+    if a.stats:
+        counts = {}
+        for r in rows:
+            counts[r["status"]] = counts.get(r["status"], 0) + 1
+        print(f"{len(rows)} repos: " + ", ".join(f"{v} {k}" for k, v in sorted(counts.items())))
+        return 0
+    text = "".join(json.dumps(r) + "\n" for r in rows)
+    if a.out:
+        with open(os.path.expanduser(a.out), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        print(f"{len(rows)} repos in {a.out}")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

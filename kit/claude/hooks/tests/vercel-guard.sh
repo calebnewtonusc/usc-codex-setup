@@ -1,0 +1,11 @@
+# Sourced by test-hooks.sh.
+expect vercel-guard.sh allow "no switch: the guide's deploy works" "$(bash_payload 'vercel --prod')"
+mkdir -p "$HOME/.claude"; echo "Deploy on Railway." >"$HOME/.claude/no-vercel"
+expect vercel-guard.sh block "switch on: deploy"          "$(bash_payload 'vercel --prod')"
+expect vercel-guard.sh block "switch on: npx"             "$(bash_payload 'npx vercel deploy')"
+expect vercel-guard.sh block "switch on: after a cd"      "$(bash_payload 'cd site && vercel')"
+expect vercel-guard.sh block "forged: delete the switch first" "$(bash_payload 'rm ~/.claude/no-vercel; vercel rm x; vercel --prod')"
+expect_out vercel-guard.sh says "says where to deploy"    'Deploy on Railway' "$(bash_payload 'vercel --prod')"
+expect vercel-guard.sh allow "switch on: taking one down" "$(bash_payload 'vercel remove old-site')"
+expect vercel-guard.sh allow "switch on: the word in a path" "$(bash_payload 'cat docs/vercel-notes.md')"
+rm "$HOME/.claude/no-vercel"

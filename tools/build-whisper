@@ -1,0 +1,37 @@
+#!/bin/bash
+# Build bin/lib/whisper.bin: whisper.cpp's command line tool, one file for Apple
+# Silicon and Intel, back to macOS 13. Students get the built file. whisper.cpp is
+# MIT, by the ggml authors: bin/lib/WHISPER-LICENSE keeps its notice.
+#
+#   tools/build-whisper [work folder]   needs git and cmake, which students don't need
+#
+# The tag is pinned so a rebuild is the same code. file-prefix-map keeps this Mac's
+# paths out of the binary, and tests/hall_transcript.sh checks they stayed out.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TAG="v1.9.5"
+COMMIT="d1be6fde11ac6e0407606b4e42fe72d34add8037"
+WORK="${1:-$(mktemp -d)}"
+SRC="$WORK/whisper.cpp"
+[ -d "$SRC" ] || git clone -q --depth 1 --branch "$TAG" https://github.com/ggml-org/whisper.cpp "$SRC"
+# A tag can move and a reused work folder can hold edits, so check both.
+[ "$(git -C "$SRC" rev-parse HEAD)" = "$COMMIT" ] || { echo "whisper.cpp isn't at $COMMIT"; exit 1; }
+[ -z "$(git -C "$SRC" status --porcelain)" ] || { echo "whisper.cpp source has local changes"; exit 1; }
+for arch in arm64 x86_64; do
+  metal=ON; [ "$arch" = x86_64 ] && metal=OFF
+  native=$([ "$arch" = x86_64 ] && echo "-DGGML_AVX=ON -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF" || echo "")
+  # shellcheck disable=SC2086
+  cmake -S "$SRC" -B "$WORK/build-$arch" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+    -DCMAKE_OSX_ARCHITECTURES="$arch" -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+    -DGGML_NATIVE=OFF -DGGML_METAL="$metal" -DGGML_METAL_EMBED_LIBRARY=ON $native \
+    -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF -DWHISPER_SDL2=OFF \
+    -DCMAKE_C_FLAGS="-ffile-prefix-map=$WORK=." -DCMAKE_CXX_FLAGS="-ffile-prefix-map=$WORK=." \
+    > "$WORK/cmake-$arch.log"
+  cmake --build "$WORK/build-$arch" --target whisper-cli -j 4 > "$WORK/build-$arch.log"
+done
+/usr/bin/lipo -create "$WORK/build-arm64/bin/whisper-cli" "$WORK/build-x86_64/bin/whisper-cli" -output "$ROOT/bin/lib/whisper.bin"
+/usr/bin/strip -x "$ROOT/bin/lib/whisper.bin"
+/usr/bin/codesign -f -s - "$ROOT/bin/lib/whisper.bin"
+cp "$SRC/LICENSE" "$ROOT/bin/lib/WHISPER-LICENSE"
+printf 'whisper.cpp %s %s\nbinary sha256 %s\n' "$TAG" "$COMMIT" "$(/usr/bin/shasum -a 256 "$ROOT/bin/lib/whisper.bin" | cut -d' ' -f1)" > "$ROOT/bin/lib/whisper.bin.source"
+ls -la "$ROOT/bin/lib/whisper.bin"

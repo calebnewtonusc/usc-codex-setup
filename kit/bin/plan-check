@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""plan-check: is this plan complete enough to argue with, and can it be committed?
+
+  plan-check PLAN.md          what's missing or empty, exit 0 clean, 1 with problems
+  plan-check PLAN.md --json   the same as data
+  plan-check PLAN.md --now    one phone screen: the active phase and what's next
+  plan-check PLAN.md --due    has this stalled? exit 1 when it has
+
+The method is the big-plan skill. This only reads structure: every part is there, and
+every number and exit has the shape it should. A plan of pure filler can pass, so a pass
+never says the plan is right. A fresh reviewer and a person decide that, which is why
+COMMITTED also needs the receipts plan-commit-guard and plan-review-receipt write. Those
+can be forged by hand: they catch mistakes and shortcuts, not someone set on faking it.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True  # a __pycache__ in the hooks folder helps nobody here
+for _where in (os.environ.get("PLAN_CORE_DIR") or "",
+               os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "claude", "hooks"),
+               os.path.expanduser("~/.claude/hooks")):
+    if _where and os.path.exists(os.path.join(_where, "plan_core.py")):
+        sys.path.insert(0, _where)
+        break
+try:
+    import plan_core
+except ImportError:
+    print("plan-check: can't find plan_core.py in ~/.claude/hooks. Run the kit's install.sh again.",
+          file=sys.stderr)
+    sys.exit(2)
+
+SECTIONS = ("status", "outcome", "capacity", "not doing", "evidence", "reference class", "riskiest assumptions",
+            "shapes", "pre-mortem", "one-way doors", "phases", "adapting", "review log")
+STATES = ("DRAFT", "COMMITTED", "PAUSED", "KILLED", "DONE")
+# A plan waiting on someone never reaches a phase's end, so it can read COMMITTED for
+# weeks. 7 days is a guess, never measured.
+STALE_DAYS = 7
+# "From memory, unverified" could otherwise fill every evidence bullet. Half is a guess.
+MAX_UNVERIFIED = 0.5
+# Each is the smallest count that still forces the thinking. Guessed, never measured.
+MIN_EVIDENCE = 3
+MIN_SHAPES = 3
+MIN_PREMORTEM = 5
+MIN_PHASES = 2
+DETAILED_PHASES = 2  # later phases stay rough on purpose, they'll change
+# Work hours and Calendar wait are apart because 2 days of work can take 5 weeks when
+# someone else has to answer.
+PHASE_FIELDS = ("Goal", "Owner", "Due", "Exit", "Stop if", "Decides", "Work hours", "Calendar wait", "Confidence")
+ROUGH_FIELDS = ("Goal", "Exit")
+# An exit nobody can fail. One of these alone, with no number, command or file.
+VAGUE_EXIT = re.compile(r"^(it |the \w+ )?(works?( well| fine| great)?|((is|looks) )?(good|done|ready|working|complete|finished|solid|shipped))\.?$", re.I)
+
+
+def sections_of(text):
+    found, name, body = {}, None, []
+    for line in text.split("\n"):
+        m = re.match(r"^##\s+(.+?)\s*$", line)
+        if m:
+            if name:
+                found[name] = "\n".join(body)
+            name, body = m.group(1).strip().lower(), []
+        elif name:
+            body.append(line)
+    if name:
+        found[name] = "\n".join(body)
+    return found
+
+
+def bullets(body):
+    """Top-level bullets, each with the indented lines under it."""
+    out = []
+    for line in body.split("\n"):
+        if re.match(r"^[-*]\s+\S", line):
+            out.append(line)
+        elif out and line.startswith((" ", "\t")) and line.strip():
+            out[-1] += "\n" + line
+    return out
+
+
+def subs(body):
+    found, title, lines = [], None, []
+    for line in body.split("\n"):
+        m = re.match(r"^###\s+(.+?)\s*$", line)
+        if m:
+            if title is not None:
+                found.append((title, "\n".join(lines)))
+            title, lines = m.group(1), []
+        elif title is not None:
+            lines.append(line)
+    if title is not None:
+        found.append((title, "\n".join(lines)))
+    return found
+
+
+def field(body, name):
+    m = re.search(rf"^\s*[-*]?\s*{re.escape(name)}:[ \t]*(.*)$", body, re.M | re.I)
+    return m.group(1).strip() if m else None
+
+
+def hours_of(value):
+    m = re.search(r"\d+(?:\.\d+)?", value or "")
+    return float(m.group()) if m else None
+
+
+def date_of(value):
+    m = re.search(r"\d{4}-\d{2}-\d{2}", value or "")
+    if not m:
+        return None
+    try:
+        return dt.date.fromisoformat(m.group())
+    except ValueError:
+        return None
+
+
+def missing_paths(evidence, base):
+    """Cited paths that aren't there. Only path-shaped things, so `git log` is fine."""
+    bad = []
+    for b in evidence:
+        for cited in re.findall(r"`([^`\s]+/[^`\s]*)`", b):
+            where = Path(os.path.expanduser(cited))
+            where = where if where.is_absolute() else Path(base) / where
+            if not where.exists():
+                bad.append(cited)
+    return bad
+
+
+def check(text, base=None, today=None):
+    problems, s = [], sections_of(text)
+    today = today or dt.date.today()
+    for name in SECTIONS:
+        if not (s.get(name) or "").strip():
+            problems.append(f"missing section: ## {name.title()}")
+
+    status = (s.get("status") or "").strip()
+    state = status.split()[0].strip(".:,;").upper() if status else ""
+    if status and state not in STATES:
+        problems.append("Status has to start with " + ", ".join(STATES))
+    if state in ("PAUSED", "KILLED", "DONE") and len(status.split()) < 3:
+        problems.append(f"{state} has to say why")
+
+    evidence = bullets(s.get("evidence", ""))
+    if s.get("evidence") and len(evidence) < MIN_EVIDENCE:
+        problems.append(f"Evidence has {len(evidence)} bullet(s), needs {MIN_EVIDENCE}")
+    for b in evidence:
+        if not re.search(r"https?://|`[^`]+`|\bSource:|\[[^\]]+\]\(", b):
+            problems.append(f"Evidence with no source: {b.strip()[:70]}")
+    if evidence:
+        unverified = [b for b in evidence if re.search(r"(?i)\bunverified\b|\bfrom memory\b", b)]
+        if len(unverified) / len(evidence) > MAX_UNVERIFIED:
+            problems.append(f"{len(unverified)} of {len(evidence)} evidence bullets are unverified, so go check more of them")
+        if base:
+            for cited in missing_paths(evidence, base):
+                problems.append(f"Evidence cites a path that isn't there: {cited}")
+
+    refs = bullets(s.get("reference class", ""))
+    if s.get("reference class") and not refs:
+        problems.append("Reference class needs a bullet per comparable, or one saying none exists and why")
+    for b in refs:
+        if not re.search(r"\d", b) and not re.search(r"(?i)\bnone\b", b):
+            problems.append(f"Reference class with no number: {b.strip()[:70]}")
+
+    assumptions = bullets(s.get("riskiest assumptions", ""))
+    if s.get("riskiest assumptions") and not assumptions:
+        problems.append("Riskiest assumptions needs at least one bullet")
+    for b in assumptions:
+        for key in ("If false", "Test", "Status"):
+            if not field(b, key):
+                problems.append(f"Assumption missing {key}: {b.strip().splitlines()[0][:70]}")
+        said = field(b, "Status")
+        if said and not re.match(r"(?i)^(untested\b|partly tested\b|tested:\s*\S)", said):
+            problems.append(f"Assumption Status has to be untested, partly tested, or tested: <result>: {said[:50]}")
+
+    shapes = subs(s.get("shapes", ""))
+    if s.get("shapes"):
+        if len(shapes) < MIN_SHAPES:
+            problems.append(f"Shapes has {len(shapes)}, needs {MIN_SHAPES} really different plans")
+        chosen = [t for t, _ in shapes if re.search(r"(?i)\bchosen\b", t)]
+        if len(chosen) != 1:
+            problems.append(f"Exactly one shape's heading has to say chosen, found {len(chosen)}")
+        for title, body in shapes:
+            if not field(body, "Bets on"):
+                problems.append(f"Shape missing Bets on: {title[:60]}")
+            if not re.search(r"(?i)\bchosen\b", title) and not field(body, "Rejected because"):
+                problems.append(f"Shape missing Rejected because: {title[:60]}")
+
+    pre = bullets(s.get("pre-mortem", ""))
+    if s.get("pre-mortem") and len(pre) < MIN_PREMORTEM:
+        problems.append(f"Pre-mortem has {len(pre)} failure(s), needs {MIN_PREMORTEM}")
+    for b in pre:
+        if not field(b, "Catch"):
+            problems.append(f"Pre-mortem failure with no Catch: {b.strip().splitlines()[0][:70]}")
+
+    if s.get("one-way doors") and not bullets(s["one-way doors"]):
+        problems.append("One-way doors needs bullets, or one saying none and why")
+
+    phases = subs(s.get("phases", ""))
+    if s.get("phases") and len(phases) < MIN_PHASES:
+        problems.append(f"Phases has {len(phases)}, needs {MIN_PHASES}")
+    for n, (title, body) in enumerate(phases):
+        for key in PHASE_FIELDS if n < DETAILED_PHASES else ROUGH_FIELDS:
+            if not field(body, key):
+                problems.append(f"{title[:50]} missing {key}")
+        exit_line = field(body, "Exit")
+        if exit_line and VAGUE_EXIT.match(exit_line):
+            problems.append(f"{title[:50]} has an Exit nobody can fail: {exit_line}")
+        effort = field(body, "Work hours")
+        if effort and n < DETAILED_PHASES and not re.search(r"(?i)reference class|guess|measured", effort):
+            problems.append(f"{title[:50]} Work hours has to say reference class, measured or guessed")
+        conf = field(body, "Confidence")
+        if conf and n < DETAILED_PHASES and not re.search(r"(?i)\b(low|medium|high)\b.*\bbecause\b", conf):
+            problems.append(f"{title[:50]} Confidence has to read low, medium or high, because ...")
+    if phases and not field(phases[0][1], "Tests"):
+        problems.append("The first phase has to say what it Tests, from Riskiest assumptions")
+
+    # The hours have to fit the calendar. Needs a number in Capacity and a date on the phase.
+    weekly = hours_of(field(s.get("capacity", ""), "Hours per week"))
+    if s.get("capacity") and not field(s["capacity"], "Hours per week"):
+        problems.append("Capacity has to say Hours per week, after school, other plans and fixed commitments")
+    total = 0.0
+    if weekly is not None:
+        for title, body in phases:
+            spend, due = hours_of(field(body, "Work hours")), date_of(field(body, "Due"))
+            total += spend or 0
+            if due and total > weekly * max((due - today).days, 0) / 7:
+                problems.append(f"{title[:50]} doesn't fit: {total:g} hours by {due} at {weekly:g} hours a week")
+    deadline = field(s.get("capacity", ""), "Deadline")
+    if deadline and not re.search(r"(?i)^none", deadline) and not field(s.get("capacity", ""), "Cut first"):
+        problems.append("A plan with a Deadline has to say what gets Cut first when it slips")
+
+    adapting = s.get("adapting", "")
+    if adapting:
+        for key in ("Change without asking", "Ask first", "Replan when"):
+            if not field(adapting, key):
+                problems.append(f"Adapting missing {key}")
+
+    independent = [b for b in bullets(s.get("review log", "")) if re.search(r"(?i)\bindependent\b", b)]
+    if state == "COMMITTED":
+        if not field(status, "Active phase"):
+            problems.append("COMMITTED has to say Active phase")
+        if not independent:
+            problems.append("COMMITTED needs an independent review in the log")
+        if "[NEED" in text:
+            problems.append("COMMITTED can't have a [NEED: ...] left in it")
+        if not re.search(r"(?i)committed by \S+.*\d{4}-\d{2}-\d{2}", status):
+            problems.append("COMMITTED needs: committed by <person>, <date>. A person commits, never the agent")
+        if assumptions and phases:
+            first = field(assumptions[0], "Status") or ""
+            if not re.match(r"(?i)^tested:", first):
+                if not re.search(r"(?i)\b(1|first|top)\b", field(phases[0][1], "Tests") or ""):
+                    problems.append("The riskiest assumption is untested and phase 1 doesn't test it")
+    return {"state": state or None, "problems": problems,
+            "counts": {"evidence": len(evidence), "shapes": len(shapes), "premortem": len(pre), "phases": len(phases)}}
+
+
+def receipt_problems(file, text):
+    out = []
+    try:
+        with open(plan_core.receipt_path(file)) as fh:
+            receipt = json.load(fh)
+        if not isinstance(receipt, dict):
+            raise ValueError
+    except (OSError, ValueError):
+        out.append("COMMITTED has no receipt: plan-commit-guard writes one when a person says \"I commit to this plan\" in chat")
+        receipt = None
+    if receipt is not None:
+        if receipt.get("core") != plan_core.core_hash(text):
+            out.append("The outcome, chosen shape, one-way doors or an exit changed since the commit, so it needs a new one")
+        needed = field(sections_of(text).get("status", ""), "Commits needed")
+        if needed:
+            signers = receipt.get("signers") if isinstance(receipt.get("signers"), list) else []
+            signed = {str(s.get("who", "")).casefold() for s in signers if isinstance(s, dict)}
+            still = [n.strip() for n in needed.split(",") if n.strip() and n.strip().casefold() not in signed]
+            if still:
+                out.append("Still needs a commit from: " + ", ".join(still))
+    try:
+        with open(plan_core.review_path(file)) as fh:
+            reviews = json.load(fh).get("reviews", [])
+    except (OSError, ValueError, AttributeError):
+        reviews = []
+    if not reviews:
+        out.append("COMMITTED has no review receipt: hand the plan's full path to a subagent, and plan-review-receipt records what it finds")
+    return out
+
+
+def active_phase(s):
+    want = field(s.get("status", ""), "Active phase")
+    phases = subs(s.get("phases", ""))
+    if not phases:
+        return None
+    for title, body in phases:
+        if want and re.search(rf"(?i)\bphase\s+{re.escape(want.strip())}\b", title):
+            return title, body
+    return phases[0]
+
+
+def now_view(text):
+    s = sections_of(text)
+    name = re.search(r"(?m)^#\s+(.+)$", text)
+    print(name.group(1) if name else "Plan")
+    print((s.get("status") or "").strip().split("\n")[0][:80])
+    active = active_phase(s)
+    if not active:
+        return 1
+    print(f"\n{active[0]}")
+    for key in ("Goal", "Owner", "Due", "Exit", "Stop if", "Decides"):
+        print(f"{key}: {field(active[1], key) or '[not set]'}")
+    return 0
+
+
+def due_view(text, today=None):
+    today = today or dt.date.today()
+    s = sections_of(text)
+    state = ((s.get("status") or "").strip().split() or [""])[0].strip(".:,;").upper()
+    if state != "COMMITTED":
+        print(f"{state or 'No status'}: nothing to chase.")
+        return 0
+    late = []
+    active = active_phase(s)
+    due = date_of(field(active[1], "Due")) if active else None
+    if due and due < today:
+        late.append(f"{active[0][:50]} was due {due}")
+    dates = [d for d in (date_of(b) for b in bullets(s.get("review log", ""))) if d]
+    if not dates or (today - max(dates)).days > STALE_DAYS:
+        late.append(f"nothing in the review log for over {STALE_DAYS} days")
+    for line in late:
+        print(f"  stalled: {line}")
+    if not late:
+        print("On track by its own dates.")
+    return 1 if late else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="plan-check", description="Is this plan complete enough to argue with?")
+    ap.add_argument("file")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--now", action="store_true", help="one phone screen: the active phase")
+    ap.add_argument("--due", action="store_true", help="has this stalled?")
+    a = ap.parse_args()
+    try:
+        text = Path(a.file).read_text(errors="replace")
+    except OSError as e:
+        print(f"plan-check: can't read {a.file}: {e.strerror}", file=sys.stderr)
+        return 2
+    if a.now:
+        return now_view(text)
+    if a.due:
+        return due_view(text)
+    result = check(text, base=os.path.dirname(os.path.abspath(a.file)))
+    if result["state"] == "COMMITTED":
+        result["problems"].extend(receipt_problems(a.file, text))
+    if a.json:
+        print(json.dumps(result, indent=2))
+    else:
+        for p in result["problems"]:
+            print(f"  {p}")
+        if not result["problems"]:
+            print(f"{a.file}: structure complete, status {result['state']}. That doesn't make it right, "
+                  "and filler can pass this: a fresh reviewer and a person decide that.")
+    return 1 if result["problems"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

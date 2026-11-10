@@ -1,0 +1,145 @@
+#!/bin/sh
+# Find every kit on this machine.
+#
+# A kit is a repo somebody lives inside for weeks while an agent walks them
+# through a process. Building one is only half the loop: a kit that cannot be
+# discovered is a kit that gets rebuilt, or worse, gets ignored while the agent
+# answers the same question turn by turn in a chat window.
+#
+# So every kit carries a .kit marker at its root, and this finds them.
+#
+# Usage:
+#   kits              human-readable list
+#   kits --context    one line for a session hook
+#   kits --paths      just the directories
+#   kits --register <dir>   remember a kit the scan cannot reach
+#
+# Searches, in order: $KITS_DIR, $REPO_DIR, ~/dev, ~/Desktop, ~/Projects, ~/kits.
+# Set KITS_DIR to override. Depth-limited, so a deep node_modules cannot slow it.
+
+MODE="${1:-list}"
+
+# Directories that get scanned. A kit cloned somewhere else would be invisible
+# forever, so anything ever found is also remembered in a registry and checked
+# first. That way a kit only has to be discovered once, and setting KITS_DIR is
+# a convenience rather than a requirement.
+REGISTRY="${KITS_REGISTRY:-$HOME/.claude/kits.paths}"
+
+ROOTS="${KITS_DIR:-} ${REPO_DIR:-} $HOME/code $HOME/dev $HOME/Desktop $HOME/Projects $HOME/kits"
+
+FOUND=""
+
+# Remembered first: cheap, and covers anything outside the scanned roots.
+if [ -f "$REGISTRY" ]; then
+  while IFS= read -r rp; do
+    [ -n "$rp" ] || continue
+    [ -f "$rp/.kit" ] || continue
+    FOUND="$FOUND $rp/.kit"
+  done < "$REGISTRY"
+fi
+for root in $ROOTS; do
+  [ -n "$root" ] || continue
+  [ -d "$root" ] || continue
+  # maxdepth 4 reaches ~/code/kits/<kit>/.kit and no further.
+  for m in $(find "$root" -maxdepth 4 -name '.kit' -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null); do
+    case " $FOUND " in *" $m "*) continue ;; esac
+    FOUND="$FOUND $m"
+  done
+done
+
+# Remember everything found, so a kit discovered once stays discoverable even if
+# it later moves outside the scanned roots.
+if [ -n "$FOUND" ]; then
+  mkdir -p "$(dirname "$REGISTRY")" 2>/dev/null
+  for m in $FOUND; do dirname "$m"; done | sort -u > "$REGISTRY.tmp" 2>/dev/null &&
+    mv "$REGISTRY.tmp" "$REGISTRY" 2>/dev/null
+fi
+
+if [ -z "$FOUND" ]; then
+  [ "$MODE" = "--context" ] && exit 0
+  # --register is the whole answer to "the scan cannot see my kit", so it has to
+  # work on a machine where the scan found nothing. That is the first kit
+  # anybody builds, and this used to print "No kits found" and exit 0 at them.
+  if [ "$MODE" != "--register" ]; then
+    echo "No kits found."
+    echo "Build one from https://github.com/calebnewtonusc/kit-template, or load the kit-builder skill."
+    exit 0
+  fi
+fi
+
+field() { grep -m1 "^$2:" "$1" 2>/dev/null | sed "s/^$2: *//"; }
+
+case "$MODE" in
+  --register)
+    # kits --register /path/to/a/kit  adds one the scan cannot reach.
+    target="${2:-$PWD}"
+    if [ ! -f "$target/.kit" ]; then
+      echo "No .kit marker in $target. A kit needs one to be findable."
+      exit 1
+    fi
+    # Registration is the moment a kit enters the world, and it is the only
+    # write this tool does, so it is the one place a gate can sit. On success
+    # craft-gate prints the rules, which is the point: a kit is a tutorial
+    # somebody follows under a deadline, and the named failure of that genre is
+    # explaining instead of walking them through.
+    #
+    # FAILS CLOSED. No craft-gate on PATH and none beside this script means
+    # nothing here knows what a good kit reads like, so it refuses. A gate that
+    # waves things through when it cannot check is worse than no gate.
+    if command -v craft-gate >/dev/null 2>&1; then
+      craft-gate onboarding-kit || exit 1
+    elif [ -x "$(dirname "$0")/craft-gate" ]; then
+      "$(dirname "$0")/craft-gate" onboarding-kit || exit 1
+    else
+      echo "kits: craft-gate not found, refusing to register a kit nothing has" >&2
+      echo "      studied the craft for. Install it with ./setup.sh" >&2
+      exit 1
+    fi
+    mkdir -p "$(dirname "$REGISTRY")"
+    { [ -f "$REGISTRY" ] && cat "$REGISTRY"; echo "$(cd "$target" && pwd)"; } |
+      sort -u > "$REGISTRY.tmp" && mv "$REGISTRY.tmp" "$REGISTRY"
+    echo "Registered $target"
+    exit 0
+    ;;
+  --paths)
+    for m in $FOUND; do dirname "$m"; done
+    ;;
+  --context)
+    # One line, for injection into a session. This runs on EVERY session start,
+    # so it is capped: an unbounded list would quietly cost more context every
+    # time somebody builds another kit. Templates and half-built kits are
+    # excluded so nobody is routed into an empty spine.
+    OUT=""; SHOWN=0; TOTAL=0
+    for m in $FOUND; do
+      st=$(field "$m" status)
+      [ "$st" = "template" ] && continue
+      n=$(field "$m" name)
+      case "$n" in ""|*"{{"*) continue ;; esac
+      TOTAL=$((TOTAL + 1))
+      [ "$SHOWN" -ge 6 ] && continue
+      u=$(field "$m" use-when)
+      # Trim each use-when to the first few phrases. Matching needs enough to
+      # recognise the domain, not the whole list.
+      u=$(printf '%s' "$u" | cut -c1-90)
+      # ~-relative keeps the line short; the agent can expand it.
+      d=$(dirname "$m"); d="~${d#$HOME}"
+      OUT="$OUT$n [$d] $u. "
+      SHOWN=$((SHOWN + 1))
+    done
+    if [ -n "$OUT" ]; then
+      MORE=""
+      [ "$TOTAL" -gt "$SHOWN" ] && MORE="Plus $((TOTAL - SHOWN)) more; run kits to see them. "
+      printf 'Kits on this machine: %s%sIf what they are asking for matches one, cd there and work inside it rather than answering turn by turn. If it matches none and the work is kit-shaped, load kit-builder.\n' "$OUT" "$MORE"
+    fi
+    exit 0
+    ;;
+  *)
+    echo ""
+    for m in $FOUND; do
+      n=$(field "$m" name); dm=$(field "$m" domain); s=$(field "$m" status); d=$(dirname "$m")
+      printf "  %-22s %s\n" "${n:-$(basename "$d")}" "${s:-ready}"
+      [ -n "$dm" ] && printf "  %-22s %s\n" "" "$dm"
+      printf "  %-22s %s\n\n" "" "$d"
+    done
+    ;;
+esac

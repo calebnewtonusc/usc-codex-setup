@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Every relative link in the docs points at something that exists.
+
+Once docs/reference/REFERENCE.md had 57 broken links, all one bug: it used
+repo-root-relative paths while living in docs/, so every link to a skill, a
+template or a snippet was missing ../. The file reads fine and every link is
+dead, which is why nobody noticed.
+
+Collects every broken link and exits 1 if there is one, so it can gate a commit.
+A %20 in a target is a space, and links inside fenced code blocks are examples,
+not links: both were reported broken (break-it, 2026-10-19).
+"""
+import pathlib, re, sys, urllib.parse
+
+ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else ".").resolve()
+SKIP = re.compile(r"^(https?:|#|mailto:|/)")
+
+def main():
+    if "--help" in sys.argv or "-h" in sys.argv:
+        print("linkcheck [folder]: every relative link in its markdown points at something that exists.")
+        return 0
+    bad = []
+    for md in sorted(p for p in ROOT.rglob("*.md") if not any(part in ("node_modules", ".git") for part in p.parts)):
+        try:
+            text = md.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        text = re.sub(r"^(```|~~~).*?^\1[^\n]*$", "", text, flags=re.S | re.M)
+        for m in re.finditer(r"\[([^\]]*)\]\(([^)\s]+)\)", text):
+            target = urllib.parse.unquote(m.group(2).split("#")[0])
+            if not target or SKIP.match(target):
+                continue
+            if not (md.parent / target).exists():
+                bad.append(f"{md.relative_to(ROOT)}: [{m.group(1)[:34]}] -> {target}")
+    for b in bad:
+        print(f"  {b}")
+    print(f"  {len(bad)} broken relative link(s)")
+    return 1 if bad else 0
+
+if __name__ == "__main__":
+    sys.exit(main())

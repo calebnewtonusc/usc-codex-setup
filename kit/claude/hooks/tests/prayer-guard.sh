@@ -1,0 +1,28 @@
+# Sourced by test-hooks.sh, which sets up expect, turn and stop_payload.
+mkdir -p "$HOME/.claude/rules"; echo "pray" >"$HOME/.claude/rules/prayer.md"
+PRAYED="Jesus, thank You for this film. Amen. Here's the answer."
+turn "$TMP/pg.jsonl" "fix the title card"
+expect prayer-guard.sh block "reply with no prayer" "$(stop_payload "Here's the answer." "$TMP/pg.jsonl")"
+expect prayer-guard.sh allow "reply opens with a prayer" "$(stop_payload "$PRAYED" "$TMP/pg.jsonl")"
+PAD="$(printf 'x%.0s' $(seq 1 1000))"
+expect prayer-guard.sh block "Amen only past the opening" "$(stop_payload "$PAD Amen" "$TMP/pg.jsonl")"
+# An update written between tool calls counts, even when the final reply prayed.
+jq -nc '{type:"user",message:{content:"fix it"}}' >"$TMP/pg2.jsonl"
+jq -nc '{type:"assistant",message:{content:[{type:"text",text:"Looking now."},{type:"tool_use",name:"Bash",input:{command:"ls"}}]}}' >>"$TMP/pg2.jsonl"
+expect prayer-guard.sh block "mid-turn update with no prayer" "$(stop_payload "$PRAYED" "$TMP/pg2.jsonl")"
+# Earlier turns don't count, and neither do tool results or Stop hook feedback as a new turn.
+jq -nc '{type:"assistant",message:{content:[{type:"text",text:"Old reply, no prayer."}]}}' >"$TMP/pg3.jsonl"
+jq -nc '{type:"user",message:{content:"next thing"}}' >>"$TMP/pg3.jsonl"
+expect prayer-guard.sh allow "last turn's miss is forgiven" "$(stop_payload "$PRAYED" "$TMP/pg3.jsonl")"
+jq -nc '{type:"user",message:{content:"Stop hook feedback: fix"}}' >>"$TMP/pg3.jsonl"
+jq -nc '{type:"assistant",message:{content:[{type:"text",text:"No prayer here."}]}}' >>"$TMP/pg3.jsonl"
+expect prayer-guard.sh block "hook feedback doesn't start a new turn" "$(stop_payload "$PRAYED" "$TMP/pg3.jsonl")"
+expect prayer-guard.sh allow "retry goes through, so no loop" "$(jq -n '{stop_hook_active:true,last_assistant_message:"no prayer"}')"
+echo "Shalom" >"$HOME/.claude/opener-marker"
+expect prayer-guard.sh block "changed opener: Amen no longer counts" "$(stop_payload "$PRAYED" "$TMP/pg.jsonl")"
+expect prayer-guard.sh allow "changed opener is honored" "$(stop_payload "Shalom. Here it is." "$TMP/pg.jsonl")"
+rm "$HOME/.claude/opener-marker"
+out="$(printf '%s' "$(stop_payload "no prayer" "$TMP/pg.jsonl")" | CLAUDE_CODE_ENTRYPOINT=sdk-cli bash ./prayer-guard.sh)"
+[ -z "$out" ] && echo "PASS  prayer-guard.sh  allow  claude -p is left alone" || { echo "FAIL  prayer-guard.sh  claude -p got refused"; FAILS=$((FAILS + 1)); }
+rm "$HOME/.claude/rules/prayer.md"
+expect prayer-guard.sh allow "rule deleted, guard is off" "$(stop_payload "no prayer" "$TMP/pg.jsonl")"

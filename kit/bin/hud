@@ -1,0 +1,399 @@
+#!/usr/bin/env bash
+# hud: put things on the screen.
+#
+# A thin wrapper over the Kyber socket. The wire format is the point of the
+# design and this does not hide it: `hud draw` takes Kyber Lines on stdin and
+# passes them through untouched, so anything you can write by hand you can pipe,
+# and an agent streaming a surface gets it on screen at the rate it writes.
+#
+# Everything else here exists because typing a socket path is not work worth
+# doing twice.
+set -euo pipefail
+
+SOCK="${BOB_HUD_SOCKET:-$HOME/.bob/hud.sock}"
+
+usage() {
+  cat <<'USAGE'
+hud draw            read Kyber Lines on stdin and draw them
+hud close <name>    take one surface off the screen
+hud press <n> [h]   press what they clicked as mark n, in hold h
+hud clear           take everything off
+hud rim [k=v ...]   open the rim editor, or set thickness|frost|tint|edge|corner
+hud files [path]    a folder's newest files on the glass (Downloads by default); `hud files off` closes it
+hud listen          hear what is said to it and draw the answer
+hud demo            put one of everything on screen
+hud screen          the display size in points, for marker coordinates
+hud status          is the display running
+hud open            start the display
+hud doctor          why the border is not on this screen
+
+Kyber Lines, in full:
+
+  @ <surface> [at=region] [w=380] [urgency=alert] [chrome=bare]
+  m <id> <x> <y> <w> <h> [label="..."] [tone=bad] [life=30]
+  u [<id>]
+  p <state> [amp=0.4]
+  c <id> <Type> prop=value ...
+  > <parent> <child> ...
+  d /pointer <json>
+  r <id>
+  - <surface>
+
+Regions: topLeft top topRight left center right bottomLeft bottom bottomRight
+Chrome:  card (default), bare (no panel at all), bracket (corner marks)
+
+  hud draw <<'EOF'
+  @ notes at=topRight w=360
+  c s Screen title="TODAY"
+  c m Metric label="Unread" value=12
+  > s m
+  r s
+  EOF
+USAGE
+}
+
+running() { [ -S "$SOCK" ]; }
+
+send() {
+  if ! running; then
+    echo "The display is not running. Start it with: hud open" >&2
+    exit 1
+  fi
+  # `nc -U` speaks Unix sockets on macOS and is present on every install.
+  # The HUD reads to EOF, so closing stdin is what ends the stream.
+  nc -U "$SOCK"
+}
+
+
+# Where this command came from, through the symlink setup.sh makes into
+# ~/.local/bin. Only the repo knows what the build number should be, so
+# `hud doctor` cannot answer "is your display out of date" without it.
+repo_root() {
+  local p="$0" t
+  while [ -L "$p" ]; do
+    t="$(readlink "$p")"
+    case "$t" in /*) p="$t" ;; *) p="$(dirname "$p")/$t" ;; esac
+  done
+  (cd "$(dirname "$p")/.." && pwd)
+}
+
+# Why is there no border on this screen?
+#
+# Five things have to be true before the presence field is visible and on
+# 2026-09-21 every one of them could fail without saying a word. the user merged
+# the presence field and saw nothing on his Mac: setup.sh links the `hud`
+# commands and only warns, once, about the app that actually draws, and
+# doctor.sh had twenty sections and none of them knew the display existed.
+# At that same moment this Mac was running build 590 against a repo at 660,
+# seventy commits of drift including the field itself, and nothing anywhere
+# said so.
+#
+# So: walk the chain in the order it breaks, name the first broken link with
+# the command that repairs it, then light the field, because the only honest
+# test of something visual is looking at it.
+hud_doctor() {
+  local fails=0 warns=0 app="" live=1 repo ver major built head runbin
+  [ "${1:-}" = "--no-lights" ] && live=0
+
+  pass_() { printf '  pass  %s\n' "$1"; }
+  warn_() { warns=$((warns + 1)); printf '  warn  %s\n' "$1"; }
+  fail_() {
+    fails=$((fails + 1))
+    printf '  FAIL  %s\n' "$1"
+    if [ -n "${2:-}" ]; then printf '        fix: %s\n' "$2"; fi
+  }
+
+  repo="$(repo_root)"
+  echo "The display"
+
+  # The floor. The bundle declares LSMinimumSystemVersion 14.0, so an older
+  # Mac does not draw a broken border, it refuses to launch the app at all
+  # and leaves someone staring at a screen with nothing wrong on it.
+  ver="$(sw_vers -productVersion 2>/dev/null || echo 0)"
+  major="${ver%%.*}"
+  case "$major" in ''|*[!0-9]*) major=0 ;; esac
+  if [ "$major" -lt 14 ]; then
+    fail_ "macOS $ver is below the 14.0 floor, so the app will not launch" \
+      "update macOS; the rest of the kit works without the display"
+  else
+    pass_ "macOS $ver is new enough"
+  fi
+
+  # The app itself. `hud` is a wrapper over a socket, so with nothing on the
+  # other end every draw fails with a socket error that says nothing about
+  # the real cause.
+  local p
+  for p in /Applications/Kyber.app "$HOME/Applications/Kyber.app" "$repo/hud/build/Kyber.app"; do
+    if [ -d "$p" ]; then app="$p"; break; fi
+  done
+  if [ -z "$app" ]; then
+    fail_ "Kyber.app is not on this Mac, so there is nothing to draw on" \
+      "cd $repo/hud && ./scripts/bundle.sh && cp -r build/Kyber.app /Applications/"
+  else
+    pass_ "app installed at $app"
+
+    # Stale build. The one that cost the most and showed the least: the app
+    # keeps running the binary it was built from, so merging a feature and
+    # never rebuilding leaves you looking for a border that is not in the
+    # code you are running. CFBundleVersion is the commit count at build.
+    #
+    # Counted at the last commit that touched the HUD, never at HEAD. BUILD
+    # is the whole repo's commit count, so comparing it to HEAD called the
+    # display stale after any commit at all: on 2026-09-21 a spec document
+    # in docs/ moved the repo 675 -> 676 and doctor demanded a rebuild of
+    # Swift that had not changed. That is worse than a wasted minute.
+    # Rebuilding writes a new bundle, the signature changes, and macOS drops
+    # the Accessibility grant the globe key needs, so a false alarm here
+    # costs the voice key. A bundle is current when its number is at least
+    # the count at the newest commit under hud/.
+    built="$(defaults read "$app/Contents/Info.plist" CFBundleVersion 2>/dev/null || echo 0)"
+    hudrev="$(git -C "$repo" log -1 --format=%H -- hud 2>/dev/null || true)"
+    if [ -n "$hudrev" ]; then
+      head="$(git -C "$repo" rev-list --count "$hudrev" 2>/dev/null || echo 0)"
+    else
+      head="$(git -C "$repo" rev-list --count HEAD 2>/dev/null || echo 0)"
+    fi
+    case "$built" in ''|*[!0-9]*) built=0 ;; esac
+    case "$head" in ''|*[!0-9]*) head=0 ;; esac
+    if [ "$head" -gt 0 ] && [ "$built" -lt "$head" ]; then
+      fail_ "the installed display is build $built and the HUD moved at $head, so Swift merged since is not running" \
+        "cd $repo/hud && ./scripts/bundle.sh && cp -r build/Kyber.app /Applications/ && killall Kyber; open -a Kyber"
+    elif [ "$built" -gt 0 ]; then
+      pass_ "build $built matches the repo"
+    fi
+
+    # The commit count above only moves when something is committed, so an
+    # edited but uncommitted Sources tree looks current to it. the user found
+    # the same staleness from the other side on 2026-09-21, a binary dated
+    # Sep 5 against sources dated Sep 20: the globe key did nothing because
+    # the app listening for it predated the code that handles it, and 159
+    # commits were not running. Both readings are kept because each one is
+    # blind where the other sees: mtimes survive an uncommitted edit and lie
+    # after a fresh clone, which sets every file to checkout time.
+    local newest binat
+    if [ -d "$repo/hud/Sources" ]; then
+      newest="$(find "$repo/hud/Sources" -name '*.swift' -print0 2>/dev/null |
+        xargs -0 stat -f '%m' 2>/dev/null | sort -rn | head -1)"
+      binat="$(stat -f '%m' "$app/Contents/MacOS/Kyber" 2>/dev/null || echo 0)"
+      case "$newest" in ''|*[!0-9]*) newest=0 ;; esac
+      case "$binat" in ''|*[!0-9]*) binat=0 ;; esac
+      if [ "$newest" -gt 0 ] && [ "$binat" -gt 0 ] && [ "$newest" -gt "$binat" ]; then
+        fail_ "hud/Sources is $(( (newest - binat) / 86400 )) day(s) newer than the installed binary, so Swift changes are not running" \
+          "cd $repo/hud && ./scripts/bundle.sh && cp -R build/Kyber.app /Applications/ && killall Kyber; open -a Kyber"
+      elif [ "$binat" -gt 0 ]; then
+        pass_ "the binary is at least as new as hud/Sources"
+      fi
+    fi
+  fi
+
+  # Running, and running the copy that was just checked. Two copies on one
+  # Mac is normal here: hud/build/Kyber.app is what bundle.sh writes and
+  # /Applications is what gets launched, and they drift.
+  runbin="$(pgrep -lf 'Kyber.app/Contents/MacOS/Kyber' 2>/dev/null | head -1 | cut -d' ' -f2- || true)"
+  if [ -z "$runbin" ]; then
+    if [ -n "$app" ]; then
+      fail_ "the display is installed but not running" "hud open, and add Kyber to System Settings > General > Login Items"
+    fi
+  else
+    pass_ "running: $runbin"
+    case "$runbin" in
+      "$app"/*) : ;;
+      *) warn_ "the running copy is not the one checked above; two builds are installed" ;;
+    esac
+  fi
+
+  # The socket, which is the only way anything reaches the glass.
+  if [ -S "$SOCK" ]; then
+    pass_ "socket open at $SOCK"
+  else
+    fail_ "no socket at $SOCK, so nothing can draw" "hud open"
+  fi
+
+  # The field's one silent failure. A Metal pipeline that will not compile
+  # leaves the rest of the HUD working and writes a single line to the
+  # system log. See the catch in PresenceField.swift.
+  if [ -n "$runbin" ]; then
+    # `process == "Kyber"` is load-bearing. Without it the query matches
+    # itself: the `log` command writes its own argv into the log, predicate
+    # text and all, so the check reported a shader failure on a Mac whose
+    # shader was fine, forever, from its own first run.
+    if log show --style compact --last 2h \
+         --predicate 'process == "Kyber" AND eventMessage CONTAINS "presence field unavailable"' \
+         2>/dev/null | grep -q "presence field unavailable"; then
+      fail_ "the field's Metal shader did not compile on this GPU, so the border cannot draw" \
+        "send this to whoever built it: log show --last 2h --predicate 'eventMessage CONTAINS \"presence field\"'"
+    else
+      pass_ "no shader failure in the last two hours of log"
+    fi
+  fi
+
+  # Nothing above proves a person can see it. This does.
+  if [ "$live" -eq 1 ] && [ -S "$SOCK" ]; then
+    echo
+    echo "  Lighting the field for six seconds. It draws on the display holding"
+    echo "  the menu bar, as liquid banked against all four edges of the screen:"
+    echo "  white and breathing, then green while it works, then it settles."
+    printf 'p attentive\n' | nc -U "$SOCK" >/dev/null 2>&1 || true
+    sleep 2
+    printf 'p acting\n' | nc -U "$SOCK" >/dev/null 2>&1 || true
+    sleep 2
+    printf 'p done\n' | nc -U "$SOCK" >/dev/null 2>&1 || true
+    sleep 2
+    printf 'p dormant\n' | nc -U "$SOCK" >/dev/null 2>&1 || true
+    echo
+    echo "  Nothing appeared? Then it is which screen you are looking at, not the"
+    echo "  code. The glass is locked to the main display, the one with the menu"
+    echo "  bar in System Settings > Displays > Arrange."
+  fi
+
+  echo
+  if [ "$fails" -gt 0 ]; then
+    echo "  $fails thing$([ "$fails" -eq 1 ] || echo s) stop$([ "$fails" -eq 1 ] && echo s) the border drawing. Fix the first one first."
+  elif [ "$warns" -gt 0 ]; then
+    echo "  Nothing is broken. $warns thing$([ "$warns" -eq 1 ] || echo s) worth knowing."
+  else
+    echo "  Everything the border needs is in place."
+  fi
+  [ "$fails" -eq 0 ] || return 2
+  [ "$warns" -eq 0 ] || return 1
+  return 0
+}
+
+case "${1:-}" in
+  draw)   # A background agent may not draw over the person's work while they
+          # are using the Mac (bin/lib/live_glass.py, 2026-10-11).
+          # Resolved through the ~/.local/bin symlink: $0's own folder has no lib/,
+          # and a missing helper refused every draw for 3 minutes on 2026-10-11.
+          gate="$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/lib/live_glass.py"
+          if [ -n "${CLAUDECODE:-}" ] && [ -f "$gate" ] && command -v python3 >/dev/null 2>&1; then
+            python3 "$gate" || exit 3
+          fi
+          send ;;
+  rim)    # The rim editor: sliders for the rim's thickness, frost, tint,
+          # edge light and corners, live on the screen. Saved to ~/.bob/rim.json.
+          # With key=value pairs it sets those instead: hud rim thickness=12.
+          running || { echo "The display is not running. Start it with: hud open" >&2; exit 1; }
+          shift
+          printf 'rim%s\n' "${*:+ $*}" | send ;;
+  files)  # A folder on the glass, the `disk` surface (hud/Sources/KyberKit/FilesGlass.swift).
+          # A path points the active pane there; `off` puts it away.
+          running || { echo "The display is not running. Start it with: hud open" >&2; exit 1; }
+          if [ "${2:-}" = off ]; then
+            printf 'files off\n' | send
+          elif [ $# -ge 2 ]; then
+            printf 'files %s\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$2")" | send
+          else
+            printf 'files\n' | send
+          fi ;;
+  close)  [ $# -ge 2 ] || { echo "hud close <name>" >&2; exit 2; }
+          printf -- '- %s\n' "$2" | send ;;
+  press)  # Backlog 117. Subscribe, send `press n`, and wait for the `pr n`
+          # answer, so the caller learns whether it pressed, failed, or was
+          # refused, instead of assuming. Two seconds: an AXPress returns in
+          # milliseconds, and a display that has not answered by then is not
+          # going to.
+          # The hold, when given, makes a press from a run that outlived its
+          # hold come back `stale` instead of landing on a newer mark 1.
+          [ $# -ge 2 ] && [[ "$2" =~ ^[1-9][0-9]*$ ]] && [[ "${3:-1}" =~ ^[1-9][0-9]*$ ]] \
+            || { echo "hud press <number> [hold]" >&2; exit 2; }
+          running || { echo "The display is not running. Start it with: hud open" >&2; exit 1; }
+          exec python3 - "$SOCK" "$2" "${3:-}" <<'PY'
+import socket, sys, time
+path, number, hold = sys.argv[1], sys.argv[2], sys.argv[3]
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(path)
+line = f"press {number}" + (f" hold={hold}" if hold else "")
+# Events, the `pr` answer included, go only to a listener that shows the
+# display's per-start token (hud/CLAUDE.md, "Who hears events").
+import os
+try:
+    token = open(os.path.join(os.path.dirname(path), "hud.token")).read().strip()
+except OSError:
+    token = ""
+sock.sendall(f"listen token={token}\n{line}\n".encode())
+sock.settimeout(0.25)
+buffer, deadline = b"", time.monotonic() + 2.0
+while time.monotonic() < deadline:
+    try:
+        chunk = sock.recv(4096)
+    except socket.timeout:
+        continue
+    if not chunk:
+        break
+    buffer += chunk
+    *lines, buffer = buffer.split(b"\n")
+    for raw in lines:
+        line = raw.decode(errors="replace")
+        if line.startswith(f"pr {number} "):
+            outcome = line.split(" ", 2)[2]
+            print(outcome)
+            sys.exit(0 if outcome == "pressed" else 1)
+        # A `!` goes to every listener, so one here may be another client's
+        # mistake; only the display's own answer to this press ends the wait.
+print("no answer within 2 s: it may still have pressed, so look before pressing again,"
+      " or the display is an older build without press", file=sys.stderr)
+sys.exit(2)
+PY
+          ;;
+  clear)  # A bare dash clears the glass. This used to synthesise an Escape
+          # keystroke, which needed Accessibility: a permission to put something
+          # away, which is backwards.
+          printf -- '-\n' | send ;;
+  listen) shift; exec "$(dirname "$0")/hud-listen" "$@" ;;
+  demo)
+    # One command that puts every kind of surface on screen at once.
+    #
+    # Worth having for a boring reason: "is this working" is otherwise answered
+    # by hand-writing a panel, and somebody evaluating this project should be
+    # able to see what it does in one word rather than reading a wire format
+    # first.
+    running || { echo "The display is not running. Start it with: hud open" >&2; exit 1; }
+    send <<'DEMO'
+p acting
+@ demo at=topRight w=400
+c s Screen title="THIS WEEK"
+c g Stack direction=grid cols=2 gap=3
+c m1 Metric label="Unread" value=12 thresholds=[{"at":10,"tone":"warn"}]
+c m2 Metric label="Overdue" value=4 thresholds=[{"at":1,"tone":"bad"}]
+c sp Sparkline label="Messages" points=[31,28,44,39,58,52,71] value="71"
+c br Bars caption="Time since last reply" rows=[{"label":"Sam","value":2,"display":"2h"},{"label":"Leo","value":9,"display":"9h"},{"label":"Alex","value":31,"display":"1d"}]
+c ev Events caption="Due" items=[{"time":"Sep 9","text":"Origin Story","accent":true},{"time":"Sep 10","text":"Two assignments"}]
+> s g sp br ev
+> g m1 m2
+r s
+@ shape at=bottomLeft w=560 chrome=bare
+c d0 Screen title="HOW A REQUEST REACHES THE SCREEN"
+c d1 Diagram aspect=2.4 parts=[{"t":"node","x":0.16,"y":0.5,"w":0.24,"h":0.3,"label":"You"},{"t":"arrow","x":0.29,"y":0.5,"x2":0.43,"y2":0.5},{"t":"node","x":0.5,"y":0.5,"w":0.22,"h":0.3,"label":"Model"},{"t":"arrow","x":0.62,"y":0.5,"x2":0.76,"y2":0.5},{"t":"node","x":0.86,"y":0.5,"w":0.24,"h":0.3,"label":"Glass","tone":"good"}]
+> d0 d1
+r d0
+@ ring at=bottom w=240 chrome=bracket
+c r0 Screen title="BRACKET"
+c r1 Ring label="Attendance" value=0.82 caption="82%"
+> r0 r1
+r r0
+m demo1 60 60 420 120 label="A mark sits on the screen, not beside it" life=25
+p attentive
+DEMO
+    echo "drew four surfaces and a mark. hud clear takes them down."
+    ;;
+  screen)
+    # Points, not pixels.
+    #
+    # Every marker coordinate is in points, and on a Retina display that is half
+    # the number a screenshot reports. Getting this wrong puts a mark in the
+    # bottom right when it was meant to be in the middle, and the mistake looks
+    # like a bug in the display rather than in the arithmetic, so the size is
+    # printed rather than left to be guessed.
+    osascript <<'OSA'
+tell application "Finder" to set b to bounds of window of desktop
+return "screen: " & (item 3 of b) & " x " & (item 4 of b) & " points, top-left origin"
+OSA
+    ;;
+  status) if running; then echo "running: $SOCK"; else echo "not running"; fi ;;
+  open)   open -a Kyber 2>/dev/null || { echo "Kyber.app is not installed" >&2; exit 1; }
+          for _ in 1 2 3 4 5 6 7 8 9 10; do running && break; sleep 0.3; done
+          running && echo "running: $SOCK" || { echo "did not come up" >&2; exit 1; } ;;
+  doctor) shift || true; rc=0; hud_doctor "$@" || rc=$?; exit "$rc" ;;
+  ""|-h|--help|help) usage ;;
+  *)      echo "unknown: $1" >&2; usage >&2; exit 2 ;;
+esac

@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""best-pass: the read a practitioner would give a draft, before anyone sees it.
+
+    best-pass email draft.md --for "a professor who hasn't answered in a week"
+    best-pass text --for "the DP on my thesis film" < draft.txt
+    kinds: email, text, linkedin, one-pager, pitch, festival
+
+A draft can be accurate and still weak, and the rules that would fix it only get used
+when somebody asks "is this as good as possible". This runs the checks that need no
+model (slop-check, prose-check, voice-check on a text), then prints the questions a
+person who does this for a living would ask. Claude answers each one honestly against
+the draft and fixes what fails before showing it to the user.
+
+Exit 0 means the mechanical checks are clean and the questions still need answering.
+Exit 1 lists what to fix. Exit 2 is bad input. Nothing here sends, and passing says
+the writing holds up, never that a fact is true.
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+
+ALL = (
+    "Is everything here something the reader needs, with no padding?",
+    "Would they know exactly what they're being asked to do after one read?",
+    "Given who this is for and what's going on, does it fit what they care about right now?",
+)
+KINDS = {
+    "email": ("Could this reader get the point in under 20 seconds on a phone?",),
+    "text": ("Does it read like one person texting someone they know?",),
+    "linkedin": ("Does a connection note give a specific reason to connect without selling?",
+                 "Is the first message after accepting free of a claim or an offer?"),
+    "one-pager": ("Does it give specific work or facts the reader can check?",
+                  "Is it straight about what's unproven?"),
+    "pitch": ("Does it lead with what this becomes and for whom, before the small first step?",
+              "Would it hold up against the first hard question this reader asks?"),
+    "festival": ("Does the logline say who wants what and what stands in the way, in one sentence?",
+                 "Would a programmer who sees 500 of these remember one specific image from it?"),
+}
+
+
+def run_tool(name, args, text):
+    tool = shutil.which(name)
+    if not tool:
+        here = os.path.join(os.path.dirname(os.path.realpath(__file__)), name)
+        tool = here if os.path.exists(here) else None
+    if not tool:
+        return None
+    try:
+        return subprocess.run([tool] + args, input=text, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="A practitioner's read on a draft. Never sends.")
+    ap.add_argument("kind", choices=sorted(KINDS))
+    ap.add_argument("file", nargs="?", help="the draft, or stdin")
+    ap.add_argument("--for", dest="audience", required=True, help="who reads it and what's going on with them")
+    args = ap.parse_args(argv)
+    try:
+        text = open(args.file, errors="replace").read() if args.file else sys.stdin.read()
+    except OSError as err:
+        print(f"best-pass: can't read the draft: {err}", file=sys.stderr)
+        return 2
+    if not text.strip():
+        print("best-pass: the draft is empty", file=sys.stderr)
+        return 2
+    fails = []
+    slop = run_tool("slop-check", ["--stdin", "--issues", "--max", "9"], text)
+    if slop and slop.returncode == 1:
+        fails.append("slop-check:\n" + slop.stdout.strip())
+    prose = run_tool("prose-check", ["--stdin"], text)
+    if prose and prose.returncode == 1:
+        fails.append("prose-check:\n" + prose.stdout.strip())
+    if args.kind == "text":
+        voice = run_tool("voice-check", ["-"], text)
+        if voice and voice.returncode == 1:
+            fails.append("voice-check:\n" + voice.stdout.strip())
+    if fails:
+        print("Fix before showing it:\n")
+        print("\n\n".join(fails))
+    print(f"\nFor: {args.audience}\nAnswer these against the draft, and fix any honest no:")
+    for q in ALL + KINDS[args.kind]:
+        print(f"  - {q}")
+    print("\nA pass covers the writing, never whether the facts are true.")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

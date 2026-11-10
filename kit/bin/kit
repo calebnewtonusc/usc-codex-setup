@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Run the user's kit: see what's on, turn a hook off or on, test the hooks, get updates.
+
+  kit status            what's wired in and what's turned off
+  kit off <hook>        stop a hook now, and keep updates from bringing it back
+  kit on <hook>         allow it again, then rewires it through an update
+  kit test              run every hook's tests, away from your real files
+  kit update            pull the newest kit and install it (backs up what it replaces)
+"""
+import json
+import os
+import subprocess
+import sys
+
+CLAUDE = os.environ.get("CLAUDE_HOME") or os.path.expanduser("~/.claude")
+SETTINGS = os.path.join(CLAUDE, "settings.json")
+OFF = os.path.join(CLAUDE, "kit-off.txt")
+
+
+def load():
+    try:
+        with open(SETTINGS) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def off_list():
+    try:
+        with open(OFF) as f:
+            return [line.strip() for line in f if line.strip()]
+    except OSError:
+        return []
+
+
+def write_off(names):
+    os.makedirs(CLAUDE, exist_ok=True)
+    with open(OFF, "w") as f:
+        f.write("".join(n + "\n" for n in names))
+
+
+def repo():
+    try:
+        with open(os.path.join(CLAUDE, "kit-repo")) as f:
+            path = f.read().strip()
+        return path if os.path.isdir(path) else None
+    except OSError:
+        return None
+
+
+def status():
+    for event, groups in sorted((load().get("hooks") or {}).items()):
+        names = [os.path.basename(h.get("command", "")) for g in groups for h in g.get("hooks", [])]
+        print(f"{event}: {', '.join(names)}")
+    off = off_list()
+    print("Turned off: " + (", ".join(off) if off else "nothing"))
+    return 0
+
+
+def turn_off(name):
+    if name not in off_list():
+        write_off(off_list() + [name])
+    data = load()
+    removed = 0
+    for groups in (data.get("hooks") or {}).values():
+        for g in groups:
+            keep = [h for h in g.get("hooks", []) if os.path.basename(h.get("command", "")) != name]
+            removed += len(g.get("hooks", [])) - len(keep)
+            g["hooks"] = keep
+        groups[:] = [g for g in groups if g.get("hooks")]
+    if removed:
+        tmp = SETTINGS + ".kit.tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, SETTINGS)
+    print(f"{name} is off" + ("." if removed else ", and it wasn't wired in."))
+    return 0
+
+
+def turn_on(name):
+    write_off([n for n in off_list() if n != name])
+    where = repo()
+    if not where:
+        print(f"{name} is allowed again. It comes back on the next `bash install.sh --update`.")
+        return 0
+    return subprocess.call(["bash", os.path.join(where, "install.sh"), "--update", "--offline"])
+
+
+def test():
+    return subprocess.call(["bash", os.path.join(CLAUDE, "hooks", "test-hooks.sh")])
+
+
+def update():
+    where = repo()
+    if not where:
+        print("I can't find the kit folder. Run install.sh from it once, then try again.")
+        return 1
+    if subprocess.call(["git", "-C", where, "pull", "--ff-only"]):
+        print("The pull didn't go through, so nothing changed. The kit folder has its own edits.")
+        return 1
+    return subprocess.call(["bash", os.path.join(where, "install.sh"), "--update"])
+
+
+def main(argv):
+    cmd = argv[0] if argv else ""
+    if cmd == "status":
+        return status()
+    if cmd in ("off", "on") and len(argv) == 2:
+        return turn_off(argv[1]) if cmd == "off" else turn_on(argv[1])
+    if cmd == "test":
+        return test()
+    if cmd == "update":
+        return update()
+    print(__doc__.strip())
+    return 0 if cmd in ("", "-h", "--help") else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
